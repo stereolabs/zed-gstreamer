@@ -29,14 +29,19 @@
 
 #define GST_ZED_CCM_SIZE 9
 
-// Parses the color-correction-matrix property: an empty text selects the color correction of the
+// Parses the color-correction-matrix property: blank text selects the color correction of the
 // camera, otherwise it is the 3x3 matrix, row by row, as 9 numbers separated by spaces, commas or
 // semicolons (brackets are ignored). Returns FALSE when the text is neither.
 static inline gboolean gst_zed_parse_color_correction_matrix(const gchar *text,
                                                              gboolean *use_camera_ccm,
                                                              float coefficients[GST_ZED_CCM_SIZE]) {
-    *use_camera_ccm = TRUE;
-    if (!text) {
+    if (text) {
+        while (g_ascii_isspace(*text)) {
+            ++text;
+        }
+    }
+    if (!text || *text == '\0') {
+        *use_camera_ccm = TRUE;
         return TRUE;
     }
 
@@ -61,10 +66,10 @@ static inline gboolean gst_zed_parse_color_correction_matrix(const gchar *text,
     }
     g_strfreev(tokens);
 
-    if (!ok || (count != 0 && count != GST_ZED_CCM_SIZE)) {
+    if (!ok || count != GST_ZED_CCM_SIZE) {
         return FALSE;
     }
-    *use_camera_ccm = (count == 0);
+    *use_camera_ccm = FALSE;
     return TRUE;
 }
 

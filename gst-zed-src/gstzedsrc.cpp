@@ -2210,7 +2210,13 @@ static void gst_zedsrc_class_init(GstZedSrcClass *klass) {
                          (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
 }
 
-static void gst_zedsrc_reset(GstZedSrc *src) {
+static void gst_zedsrc_reset(GstZedSrc *src, gboolean defer_camera_close) {
+    if (src->svo_rec_active) {
+        src->zed.disableRecording();
+        src->svo_rec_active = FALSE;
+        GST_INFO_OBJECT(src, "SVO recording stopped");
+    }
+
 #if defined(SL_ENABLE_ADVANCED_CAPTURE_API) && defined(HAVE_NVBUFSURFTRANSFORM)
     gst_zedsrc_stereo_sbs_pool_cleanup(src, FALSE);
 #endif
@@ -2218,7 +2224,7 @@ static void gst_zedsrc_reset(GstZedSrc *src) {
 #ifdef SL_ENABLE_ADVANCED_CAPTURE_API
     g_mutex_lock(&src->close_lock);
     gint in_use = g_atomic_int_get(&src->raw_buffers_in_use);
-    if (in_use > 0 && src->zed.isOpened()) {
+    if (defer_camera_close && in_use > 0 && src->zed.isOpened()) {
         // Closing now would free the images still used downstream
         GST_INFO_OBJECT(src,
                         "%d images are still used downstream, the camera is closed once they "
@@ -2227,9 +2233,11 @@ static void gst_zedsrc_reset(GstZedSrc *src) {
         src->close_pending = TRUE;
     } else if (src->zed.isOpened()) {
         src->zed.close();
+        src->close_pending = FALSE;
     }
     g_mutex_unlock(&src->close_lock);
 #else
+    (void) defer_camera_close;
     if (src->zed.isOpened()) {
         src->zed.close();
     }
@@ -2416,7 +2424,7 @@ static void gst_zedsrc_init(GstZedSrc *src) {
     g_mutex_init(&src->close_lock);
 #endif
 
-    gst_zedsrc_reset(src);
+    gst_zedsrc_reset(src, FALSE);
 }
 
 void gst_zedsrc_set_property(GObject *object, guint property_id, const GValue *value,
@@ -3541,8 +3549,7 @@ static gboolean gst_zedsrc_apply_color_correction_matrix(GstZedSrc *src, gboolea
 }
 #endif
 
-static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
-    GstZedSrc *src = GST_ZED_SRC(bsrc);
+static gboolean gst_zedsrc_start_camera(GstZedSrc *src) {
     sl::ERROR_CODE ret;
 
 #if (ZED_SDK_MAJOR_VERSION != 5)
@@ -3564,13 +3571,6 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
     }
     g_mutex_unlock(&src->close_lock);
 #endif
-    // A start that failed after open() leaves the camera open (GstBaseSrc does not call stop()),
-    // and since ZED SDK 5.6 open() fails on an opened camera instead of closing it
-    if (src->zed.isOpened()) {
-        GST_INFO_OBJECT(src, "Closing the camera left open by a failed start");
-        src->zed.close();
-    }
-
     // ----> Set init parameters
     sl::InitParameters init_params;
 
@@ -4197,20 +4197,21 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
     return TRUE;
 }
 
-static gboolean gst_zedsrc_stop(GstBaseSrc *bsrc) {
+static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
     GstZedSrc *src = GST_ZED_SRC(bsrc);
-
-    GST_TRACE_OBJECT(src, "gst_zedsrc_stop");
-
-    // Stop SVO recording if active
-    if (src->svo_rec_active) {
-        src->zed.disableRecording();
-        src->svo_rec_active = FALSE;
-        GST_INFO_OBJECT(src, "SVO recording stopped on pipeline stop");
+    if (gst_zedsrc_start_camera(src)) {
+        return TRUE;
     }
 
-    gst_zedsrc_reset(src);
+    // GstBaseSrc skips stop() when start() fails. No buffers belong to the failed run.
+    gst_zedsrc_reset(src, FALSE);
+    return FALSE;
+}
 
+static gboolean gst_zedsrc_stop(GstBaseSrc *bsrc) {
+    GstZedSrc *src = GST_ZED_SRC(bsrc);
+    GST_TRACE_OBJECT(src, "gst_zedsrc_stop");
+    gst_zedsrc_reset(src, TRUE);
     return TRUE;
 }
 
@@ -4399,7 +4400,7 @@ static void gst_zedsrc_setup_runtime_parameters(GstZedSrc *src,
 static void gst_zedsrc_attach_metadata(GstZedSrc *src, GstBuffer *buf, GstClockTime clock_time) {
     ZedInfo info;
     ZedPose pose;
-    ZedSensors sens;
+    ZedSensors sens = {};
     ZedObjectData *obj_data = new ZedObjectData[GST_ZEDSRC_MAX_OBJECTS];
     memset(obj_data, 0, GST_ZEDSRC_MAX_OBJECTS * sizeof(ZedObjectData));
 
@@ -4457,60 +4458,47 @@ static void gst_zedsrc_attach_metadata(GstZedSrc *src, GstBuffer *buf, GstClockT
     // <---- Positional Tracking
 
     // ----> Sensors metadata
-    if (cam_info.camera_model != sl::MODEL::ZED) {
-        sens.sens_avail = TRUE;
-        sens.imu.imu_avail = TRUE;
-#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
-        // With imu-sampling-rate=OFF, the ZED X family cameras are opened without their IMU
-        if (src->imu_sampling_rate == GST_ZEDSRC_IMU_RATE_OFF &&
-            !cam_info.sensors_configuration.isSensorAvailable(sl::SENSOR_TYPE::GYROSCOPE)) {
-            sens.imu.imu_avail = FALSE;
+    sl::SensorsData sens_data;
+    if (cam_info.camera_model != sl::MODEL::ZED &&
+        src->zed.getSensorsData(sens_data, sl::TIME_REFERENCE::IMAGE) == sl::ERROR_CODE::SUCCESS) {
+        if (cam_info.sensors_configuration.isSensorAvailable(sl::SENSOR_TYPE::GYROSCOPE)) {
+            sens.imu.imu_avail = TRUE;
+            sens.imu.acc[0] = sens_data.imu.linear_acceleration.x;
+            sens.imu.acc[1] = sens_data.imu.linear_acceleration.y;
+            sens.imu.acc[2] = sens_data.imu.linear_acceleration.z;
+            sens.imu.gyro[0] = sens_data.imu.angular_velocity.x;
+            sens.imu.gyro[1] = sens_data.imu.angular_velocity.y;
+            sens.imu.gyro[2] = sens_data.imu.angular_velocity.z;
         }
-#endif
 
-        sl::SensorsData sens_data;
-        src->zed.getSensorsData(sens_data, sl::TIME_REFERENCE::IMAGE);
-
-        sens.imu.acc[0] = sens_data.imu.linear_acceleration.x;
-        sens.imu.acc[1] = sens_data.imu.linear_acceleration.y;
-        sens.imu.acc[2] = sens_data.imu.linear_acceleration.z;
-        sens.imu.gyro[0] = sens_data.imu.angular_velocity.x;
-        sens.imu.gyro[1] = sens_data.imu.angular_velocity.y;
-        sens.imu.gyro[2] = sens_data.imu.angular_velocity.z;
-
-        if (cam_info.camera_model != sl::MODEL::ZED_M) {
+        if (sens_data.magnetometer.is_available) {
             sens.mag.mag_avail = TRUE;
             sens.mag.mag[0] = sens_data.magnetometer.magnetic_field_calibrated.x;
             sens.mag.mag[1] = sens_data.magnetometer.magnetic_field_calibrated.y;
             sens.mag.mag[2] = sens_data.magnetometer.magnetic_field_calibrated.z;
-            sens.env.env_avail = TRUE;
-
-            float temp;
-            sens_data.temperature.get(sl::SensorsData::TemperatureData::SENSOR_LOCATION::BAROMETER,
-                                      temp);
-            sens.env.temp = temp;
-            sens.env.press = sens_data.barometer.pressure * 1e-2;
-
-            float tempL, tempR;
-            sens_data.temperature.get(
-                sl::SensorsData::TemperatureData::SENSOR_LOCATION::ONBOARD_LEFT, tempL);
-            sens_data.temperature.get(
-                sl::SensorsData::TemperatureData::SENSOR_LOCATION::ONBOARD_RIGHT, tempR);
-            sens.temp.temp_avail = TRUE;
-            sens.temp.temp_cam_left = tempL;
-            sens.temp.temp_cam_right = tempR;
-        } else {
-            sens.mag.mag_avail = FALSE;
-            sens.env.env_avail = FALSE;
-            sens.temp.temp_avail = FALSE;
         }
-    } else {
-        sens.sens_avail = FALSE;
-        sens.imu.imu_avail = FALSE;
-        sens.mag.mag_avail = FALSE;
-        sens.env.env_avail = FALSE;
-        sens.temp.temp_avail = FALSE;
+        using TemperatureLocation = sl::SensorsData::TemperatureData::SENSOR_LOCATION;
+        if (sens_data.barometer.is_available) {
+            sens.env.env_avail = TRUE;
+            sens.env.press = sens_data.barometer.pressure * 1e-2;
+            float temp;
+            if (sens_data.temperature.get(TemperatureLocation::BAROMETER, temp) ==
+                sl::ERROR_CODE::SUCCESS) {
+                sens.env.temp = temp;
+            }
+        }
+        float temp_left, temp_right;
+        if (sens_data.temperature.get(TemperatureLocation::ONBOARD_LEFT, temp_left) ==
+                sl::ERROR_CODE::SUCCESS &&
+            sens_data.temperature.get(TemperatureLocation::ONBOARD_RIGHT, temp_right) ==
+                sl::ERROR_CODE::SUCCESS) {
+            sens.temp.temp_avail = TRUE;
+            sens.temp.temp_cam_left = temp_left;
+            sens.temp.temp_cam_right = temp_right;
+        }
     }
+    sens.sens_avail =
+        sens.imu.imu_avail || sens.mag.mag_avail || sens.env.env_avail || sens.temp.temp_avail;
     // <---- Sensors metadata
 
     // ----> Object detection metadata

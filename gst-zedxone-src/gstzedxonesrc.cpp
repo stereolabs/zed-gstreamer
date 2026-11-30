@@ -39,6 +39,7 @@ GST_DEBUG_CATEGORY_STATIC(gst_zedxonesrc_debug);
 #include "gstzedxonesrc.h"
 
 #include <chrono>
+#include <string>
 
 // Features added after the oldest supported ZED SDK version are only built when available
 #define GST_ZEDXONESRC_SDK_AT_LEAST(major, minor)                                                  \
@@ -55,6 +56,7 @@ static void gst_zedxonesrc_finalize(GObject *object);
 
 static gboolean gst_zedxonesrc_start(GstBaseSrc *src);
 static gboolean gst_zedxonesrc_stop(GstBaseSrc *src);
+static void gst_zedxonesrc_stop_svo_recording(GstZedXOneSrc *src);
 static GstCaps *gst_zedxonesrc_get_caps(GstBaseSrc *src, GstCaps *filter);
 static gboolean gst_zedxonesrc_set_caps(GstBaseSrc *src, GstCaps *caps);
 static gboolean gst_zedxonesrc_negotiate(GstBaseSrc *src);
@@ -981,11 +983,13 @@ static void gst_zedxonesrc_class_init(GstZedXOneSrcClass *klass) {
 #endif
 }
 
-static void gst_zedxonesrc_reset(GstZedXOneSrc *src) {
+static void gst_zedxonesrc_reset(GstZedXOneSrc *src, gboolean defer_camera_close) {
+    gst_zedxonesrc_stop_svo_recording(src);
+
 #ifdef SL_ENABLE_ADVANCED_CAPTURE_API
     g_mutex_lock(&src->_closeLock);
     gint in_use = g_atomic_int_get(&src->_rawBuffersInUse);
-    if (in_use > 0 && src->_zed->isOpened()) {
+    if (defer_camera_close && in_use > 0 && src->_zed->isOpened()) {
         // Closing now would free the images still used downstream
         GST_INFO_OBJECT(src,
                         "%d images are still used downstream, the camera is closed once they "
@@ -994,9 +998,11 @@ static void gst_zedxonesrc_reset(GstZedXOneSrc *src) {
         src->_closePending = TRUE;
     } else if (src->_zed->isOpened()) {
         src->_zed->close();
+        src->_closePending = FALSE;
     }
     g_mutex_unlock(&src->_closeLock);
 #else
+    (void) defer_camera_close;
     if (src->_zed->isOpened()) {
         src->_zed->close();
     }
@@ -1112,6 +1118,7 @@ static void gst_zedxonesrc_init(GstZedXOneSrc *src) {
 
     src->_denoising = DEFAULT_PROP_DENOISING;
     src->_colorCorrectionMatrix = g_string_new(DEFAULT_PROP_COLOR_CORRECTION_MATRIX);
+    src->_ccmUpdated = FALSE;
     src->_imuSamplingRate = DEFAULT_PROP_IMU_SAMPLING_RATE;
     src->_imuAccelRange = DEFAULT_PROP_IMU_ACCEL_RANGE;
     src->_imuGyroRange = DEFAULT_PROP_IMU_GYRO_RANGE;
@@ -1133,7 +1140,7 @@ static void gst_zedxonesrc_init(GstZedXOneSrc *src) {
     g_mutex_init(&src->_closeLock);
 #endif
 
-    gst_zedxonesrc_reset(src);
+    gst_zedxonesrc_reset(src, FALSE);
 }
 
 #if GST_ZEDXONESRC_SDK_AT_LEAST(5, 6)
@@ -1142,22 +1149,30 @@ static void gst_zedxonesrc_init(GstZedXOneSrc *src) {
 // only gets a warning when a matrix is set.
 static gboolean gst_zedxonesrc_apply_color_correction_matrix(GstZedXOneSrc *src,
                                                              gboolean at_start) {
-    const gchar *text = src->_colorCorrectionMatrix->str;
+    GST_OBJECT_LOCK(src);
+    if (!at_start && !src->_ccmUpdated) {
+        GST_OBJECT_UNLOCK(src);
+        return TRUE;
+    }
+    const std::string text(src->_colorCorrectionMatrix->str);
+    src->_ccmUpdated = FALSE;
+    GST_OBJECT_UNLOCK(src);
+
     gboolean use_camera_ccm = TRUE;
     float coefficients[GST_ZED_CCM_SIZE];
-    if (!gst_zed_parse_color_correction_matrix(text, &use_camera_ccm, coefficients)) {
+    if (!gst_zed_parse_color_correction_matrix(text.c_str(), &use_camera_ccm, coefficients)) {
         if (at_start) {
             GST_ELEMENT_ERROR(src, RESOURCE, SETTINGS,
                               ("Invalid ctrl-color-correction-matrix '%s': 9 numbers, row by row, "
                                "or an empty text are expected",
-                               text),
+                               text.c_str()),
                               (NULL));
             return FALSE;
         }
         GST_ELEMENT_WARNING(src, RESOURCE, SETTINGS,
                             ("Invalid ctrl-color-correction-matrix '%s': 9 numbers, row by row, "
                              "or an empty text are expected. The matrix is unchanged",
-                             text),
+                             text.c_str()),
                             (NULL));
         return TRUE;
     }
@@ -1190,7 +1205,7 @@ static gboolean gst_zedxonesrc_apply_color_correction_matrix(GstZedXOneSrc *src,
         return TRUE;
     }
     GST_INFO_OBJECT(src, " * Color correction matrix: %s",
-                    use_camera_ccm ? "camera default" : text);
+                    use_camera_ccm ? "camera default" : text.c_str());
     return TRUE;
 }
 #endif
@@ -1446,13 +1461,10 @@ void gst_zedxonesrc_set_property(GObject *object, guint property_id, const GValu
         break;
     case PROP_COLOR_CORRECTION_MATRIX:
         str = g_value_get_string(value);
+        GST_OBJECT_LOCK(src);
         g_string_assign(src->_colorCorrectionMatrix, str ? str : "");
-#if GST_ZEDXONESRC_SDK_AT_LEAST(5, 6)
-        // Applied by start() until the camera is open
-        if (src->_zed && src->_zed->isOpened()) {
-            gst_zedxonesrc_apply_color_correction_matrix(src, FALSE);
-        }
-#endif
+        src->_ccmUpdated = TRUE;
+        GST_OBJECT_UNLOCK(src);
         break;
     case PROP_IMU_SAMPLING_RATE:
         src->_imuSamplingRate = g_value_get_enum(value);
@@ -1609,7 +1621,9 @@ void gst_zedxonesrc_get_property(GObject *object, guint property_id, GValue *val
         g_value_set_enum(value, src->_streamType);
         break;
     case PROP_COLOR_CORRECTION_MATRIX:
+        GST_OBJECT_LOCK(src);
         g_value_set_string(value, src->_colorCorrectionMatrix->str);
+        GST_OBJECT_UNLOCK(src);
         break;
     case PROP_IMU_SAMPLING_RATE:
         g_value_set_enum(value, src->_imuSamplingRate);
@@ -1822,9 +1836,7 @@ static gboolean gst_zedxonesrc_calculate_caps(GstZedXOneSrc *src) {
     return TRUE;
 }
 
-static gboolean gst_zedxonesrc_start(GstBaseSrc *bsrc) {
-    GstZedXOneSrc *src = GST_ZED_X_ONE_SRC(bsrc);
-
+static gboolean gst_zedxonesrc_start_camera(GstZedXOneSrc *src) {
 #if (ZED_SDK_MAJOR_VERSION < 5)
     GST_ELEMENT_ERROR(src, LIBRARY, FAILED, ("Wrong ZED SDK version. SDK v5.0 or newer required"),
                       (NULL));
@@ -1845,15 +1857,6 @@ static gboolean gst_zedxonesrc_start(GstBaseSrc *bsrc) {
     }
     g_mutex_unlock(&src->_closeLock);
 #endif
-    // A start that failed after open() leaves the camera open (GstBaseSrc does not call stop()),
-    // and since ZED SDK 5.6 open() fails on an opened camera instead of closing it
-    if (src->_zed->isOpened()) {
-        GST_INFO_OBJECT(src, "Closing the camera left open by a failed start");
-        // start() starts the SVO recording before steps that can still fail
-        gst_zedxonesrc_stop_svo_recording(src);
-        src->_zed->close();
-    }
-
     // ----> Set init parameters
     sl::InitParametersOne init_params;
 
@@ -1957,12 +1960,14 @@ static gboolean gst_zedxonesrc_start(GstBaseSrc *bsrc) {
     {
         gboolean use_camera_ccm = TRUE;
         float coefficients[GST_ZED_CCM_SIZE];
-        if (!gst_zed_parse_color_correction_matrix(src->_colorCorrectionMatrix->str,
-                                                   &use_camera_ccm, coefficients)) {
+        GST_OBJECT_LOCK(src);
+        const std::string text(src->_colorCorrectionMatrix->str);
+        GST_OBJECT_UNLOCK(src);
+        if (!gst_zed_parse_color_correction_matrix(text.c_str(), &use_camera_ccm, coefficients)) {
             GST_ELEMENT_ERROR(src, RESOURCE, SETTINGS,
                               ("Invalid ctrl-color-correction-matrix '%s': 9 numbers, row by row, "
                                "or an empty text are expected",
-                               src->_colorCorrectionMatrix->str),
+                               text.c_str()),
                               (NULL));
             return FALSE;
         }
@@ -2202,16 +2207,21 @@ static gboolean gst_zedxonesrc_start(GstBaseSrc *bsrc) {
     return TRUE;
 }
 
+static gboolean gst_zedxonesrc_start(GstBaseSrc *bsrc) {
+    GstZedXOneSrc *src = GST_ZED_X_ONE_SRC(bsrc);
+    if (gst_zedxonesrc_start_camera(src)) {
+        return TRUE;
+    }
+
+    // GstBaseSrc skips stop() when start() fails. No buffers belong to the failed run.
+    gst_zedxonesrc_reset(src, FALSE);
+    return FALSE;
+}
+
 static gboolean gst_zedxonesrc_stop(GstBaseSrc *bsrc) {
     GstZedXOneSrc *src = GST_ZED_X_ONE_SRC(bsrc);
-
     GST_TRACE_OBJECT(src, "gst_zedxonesrc_stop");
-
-    // Stop SVO recording if active
-    gst_zedxonesrc_stop_svo_recording(src);
-
-    gst_zedxonesrc_reset(src);
-
+    gst_zedxonesrc_reset(src, TRUE);
     return TRUE;
 }
 
@@ -2354,6 +2364,37 @@ static void gst_zedxonesrc_set_meta_timestamps(GstZedXOneSrc *src, GstZedSrcMeta
 #endif
 }
 
+static ZedSensors gst_zedxonesrc_get_sensors_metadata(GstZedXOneSrc *src,
+                                                      sl::SensorsConfiguration &configuration) {
+    ZedSensors sens = {};
+    if (!configuration.isSensorAvailable(sl::SENSOR_TYPE::GYROSCOPE)) {
+        return sens;
+    }
+
+    sl::SensorsData data;
+    if (src->_zed->getSensorsData(data, sl::TIME_REFERENCE::IMAGE) != sl::ERROR_CODE::SUCCESS) {
+        return sens;
+    }
+
+    sens.sens_avail = TRUE;
+    sens.imu.imu_avail = TRUE;
+    sens.imu.acc[0] = data.imu.linear_acceleration.x;
+    sens.imu.acc[1] = data.imu.linear_acceleration.y;
+    sens.imu.acc[2] = data.imu.linear_acceleration.z;
+    sens.imu.gyro[0] = data.imu.angular_velocity.x;
+    sens.imu.gyro[1] = data.imu.angular_velocity.y;
+    sens.imu.gyro[2] = data.imu.angular_velocity.z;
+
+    float temp;
+    if (data.temperature.get(sl::SensorsData::TemperatureData::SENSOR_LOCATION::IMU, temp) ==
+        sl::ERROR_CODE::SUCCESS) {
+        sens.temp.temp_avail = TRUE;
+        sens.temp.temp_cam_left = temp;
+        sens.temp.temp_cam_right = temp;
+    }
+    return sens;
+}
+
 #ifdef SL_ENABLE_ADVANCED_CAPTURE_API
 typedef struct {
     GstZedXOneSrc *src;
@@ -2442,6 +2483,10 @@ static GstFlowReturn gst_zedxonesrc_create(GstPushSrc *psrc, GstBuffer **outbuf)
         src->_isStarted = TRUE;
     }
 
+#if GST_ZEDXONESRC_SDK_AT_LEAST(5, 6)
+    gst_zedxonesrc_apply_color_correction_matrix(src, FALSE);
+#endif
+
     sl::RawBuffer *raw_buffer = NULL;
     for (;;) {
         // Grab frame
@@ -2513,34 +2558,7 @@ static GstFlowReturn gst_zedxonesrc_create(GstPushSrc *psrc, GstBuffer **outbuf)
     info.grab_single_frame_height = cam_info.camera_configuration.resolution.height;
 
     // ----> Sensors metadata
-    ZedSensors sens;
-    sens.sens_avail = TRUE;
-    sl::SensorsData sens_data;
-    src->_zed->getSensorsData(sens_data, sl::TIME_REFERENCE::IMAGE);
-
-    sens.imu.imu_avail = TRUE;
-#if GST_ZEDXONESRC_SDK_AT_LEAST(5, 6)
-    // With imu-sampling-rate=OFF, the camera is opened without its IMU
-    if (src->_imuSamplingRate == GST_ZEDXONESRC_IMU_RATE_OFF &&
-        !cam_info.sensors_configuration.isSensorAvailable(sl::SENSOR_TYPE::GYROSCOPE)) {
-        sens.imu.imu_avail = FALSE;
-    }
-#endif
-    sens.imu.acc[0] = sens_data.imu.linear_acceleration.x;
-    sens.imu.acc[1] = sens_data.imu.linear_acceleration.y;
-    sens.imu.acc[2] = sens_data.imu.linear_acceleration.z;
-    sens.imu.gyro[0] = sens_data.imu.angular_velocity.x;
-    sens.imu.gyro[1] = sens_data.imu.angular_velocity.y;
-    sens.imu.gyro[2] = sens_data.imu.angular_velocity.z;
-
-    float temp;
-    sens_data.temperature.get(sl::SensorsData::TemperatureData::SENSOR_LOCATION::IMU, temp);
-    sens.temp.temp_avail = sens.imu.imu_avail;   // The temperature of the IMU
-    sens.temp.temp_cam_left = temp;
-    sens.temp.temp_cam_right = temp;
-
-    sens.mag.mag_avail = FALSE;
-    sens.env.env_avail = FALSE;
+    ZedSensors sens = gst_zedxonesrc_get_sensors_metadata(src, cam_info.sensors_configuration);
 
     // ----> Positional Tracking metadata
     ZedPose pose;
@@ -2606,6 +2624,10 @@ static GstFlowReturn gst_zedxonesrc_fill(GstPushSrc *psrc, GstBuffer *buf) {
     sl::Mat img;
     const sl::VIEW view_type =
         src->_outputRectifiedImage ? sl::VIEW::LEFT : sl::VIEW::LEFT_UNRECTIFIED;
+
+#if GST_ZEDXONESRC_SDK_AT_LEAST(5, 6)
+    gst_zedxonesrc_apply_color_correction_matrix(src, FALSE);
+#endif
 
     for (;;) {
         // ----> ZED grab
@@ -2676,40 +2698,8 @@ static GstFlowReturn gst_zedxonesrc_fill(GstPushSrc *psrc, GstBuffer *buf) {
 
     // ----> Sensors metadata
     GST_TRACE("Sensors metadata");
-    ZedSensors sens;
-
-    sens.sens_avail = TRUE;
-    sl::SensorsData sens_data;
-    src->_zed->getSensorsData(sens_data, sl::TIME_REFERENCE::IMAGE);
-
-    // IMU
-    GST_TRACE("IMU");
-    sens.imu.imu_avail = TRUE;
-#if GST_ZEDXONESRC_SDK_AT_LEAST(5, 6)
-    // With imu-sampling-rate=OFF, the camera is opened without its IMU
-    if (src->_imuSamplingRate == GST_ZEDXONESRC_IMU_RATE_OFF &&
-        !cam_info.sensors_configuration.isSensorAvailable(sl::SENSOR_TYPE::GYROSCOPE)) {
-        sens.imu.imu_avail = FALSE;
-    }
-#endif
-    sens.imu.acc[0] = sens_data.imu.linear_acceleration.x;
-    sens.imu.acc[1] = sens_data.imu.linear_acceleration.y;
-    sens.imu.acc[2] = sens_data.imu.linear_acceleration.z;
-    sens.imu.gyro[0] = sens_data.imu.angular_velocity.x;
-    sens.imu.gyro[1] = sens_data.imu.angular_velocity.y;
-    sens.imu.gyro[2] = sens_data.imu.angular_velocity.z;
-
-    // TEMPERATURE
-    GST_TRACE("TEMPERATURE");
-    sens.temp.temp_avail = sens.imu.imu_avail;   // The temperature of the IMU
-    float temp;
-    sens_data.temperature.get(sl::SensorsData::TemperatureData::SENSOR_LOCATION::IMU, temp);
-    sens.temp.temp_cam_left = temp;
-    sens.temp.temp_cam_right = temp;
-
-    sens.mag.mag_avail = FALSE;
-    sens.env.env_avail = FALSE;
-    // <---- Sensors metadata metadata
+    ZedSensors sens = gst_zedxonesrc_get_sensors_metadata(src, cam_info.sensors_configuration);
+    // <---- Sensors metadata
 
     // ----> Positional Tracking metadata
     GST_TRACE("Positional Tracking metadata");
