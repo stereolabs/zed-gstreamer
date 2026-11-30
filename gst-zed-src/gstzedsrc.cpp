@@ -35,6 +35,7 @@
 GST_DEBUG_CATEGORY_STATIC(gst_zedsrc_debug);
 #define GST_CAT_DEFAULT gst_zedsrc_debug
 
+#include "common/gst-zed-color-correction.hpp"
 #include "gst-zed-meta/gstzedmeta.h"
 #include "gstzedsrc.h"
 
@@ -371,6 +372,11 @@ enum {
     PROP_POS_COMPUTE_PREF,
     PROP_BT_MODEL_GEN,
     PROP_NV12_RECTIFIED,
+    PROP_DEPTH_COMPUTE_DEVICE,
+    PROP_IMU_SAMPLING_RATE,
+    PROP_IMU_ACCEL_RANGE,
+    PROP_IMU_GYRO_RANGE,
+    PROP_COLOR_CORRECTION_MATRIX,
     N_PROPERTIES
 };
 
@@ -474,8 +480,39 @@ typedef enum {
 typedef enum {
     GST_ZEDSRC_COMPUTE_PREF_AUTO = 0,
     GST_ZEDSRC_COMPUTE_PREF_PREFER_CPU = 1,
-    GST_ZEDSRC_COMPUTE_PREF_PREFER_GPU = 2
+    GST_ZEDSRC_COMPUTE_PREF_PREFER_GPU = 2,
+    GST_ZEDSRC_COMPUTE_PREF_PREFER_ACCELERATORS = 3
 } GstZedSrcComputePref;
+
+typedef enum {
+    GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_AUTO = 0,
+    GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_GPU = 1,
+    GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_DLA = 2,
+    GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_PVA = 3
+} GstZedSrcDepthComputeDevice;
+
+typedef enum {
+    GST_ZEDSRC_IMU_RATE_DEFAULT = 0,
+    GST_ZEDSRC_IMU_RATE_200HZ = 1,
+    GST_ZEDSRC_IMU_RATE_400HZ = 2,
+    GST_ZEDSRC_IMU_RATE_OFF = 3
+} GstZedSrcImuSamplingRate;
+
+typedef enum {
+    GST_ZEDSRC_ACCEL_RANGE_DEFAULT = 0,
+    GST_ZEDSRC_ACCEL_RANGE_3G = 1,
+    GST_ZEDSRC_ACCEL_RANGE_6G = 2,
+    GST_ZEDSRC_ACCEL_RANGE_12G = 3,
+    GST_ZEDSRC_ACCEL_RANGE_24G = 4
+} GstZedSrcAccelRange;
+
+typedef enum {
+    GST_ZEDSRC_GYRO_RANGE_DEFAULT = 0,
+    GST_ZEDSRC_GYRO_RANGE_250DPS = 1,
+    GST_ZEDSRC_GYRO_RANGE_500DPS = 2,
+    GST_ZEDSRC_GYRO_RANGE_1000DPS = 3,
+    GST_ZEDSRC_GYRO_RANGE_2000DPS = 4
+} GstZedSrcGyroRange;
 
 typedef enum { GST_ZEDSRC_BT_MODEL_GEN_1 = 0, GST_ZEDSRC_BT_MODEL_GEN_2 = 1 } GstZedSrcBtModelGen;
 
@@ -499,6 +536,36 @@ static_assert(static_cast<int>(sl::BODY_TRACKING_MODEL_GEN::GEN_1) == GST_ZEDSRC
                       GST_ZEDSRC_BT_MODEL_GEN_2,
               "GstZedSrcBtModelGen does not match sl::BODY_TRACKING_MODEL_GEN");
 #endif
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+static_assert(static_cast<int>(sl::COMPUTE_PREFERENCE::PREFER_ACCELERATORS) ==
+                  GST_ZEDSRC_COMPUTE_PREF_PREFER_ACCELERATORS,
+              "GstZedSrcComputePref does not match sl::COMPUTE_PREFERENCE");
+static_assert(
+    static_cast<int>(sl::DEPTH_COMPUTE_DEVICE::AUTO) == GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_AUTO &&
+        static_cast<int>(sl::DEPTH_COMPUTE_DEVICE::GPU) == GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_GPU &&
+        static_cast<int>(sl::DEPTH_COMPUTE_DEVICE::DLA) == GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_DLA &&
+        static_cast<int>(sl::DEPTH_COMPUTE_DEVICE::PVA) == GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_PVA,
+    "GstZedSrcDepthComputeDevice does not match sl::DEPTH_COMPUTE_DEVICE");
+static_assert(static_cast<int>(sl::IMU_SAMPLING_RATE::DEFAULT) == GST_ZEDSRC_IMU_RATE_DEFAULT &&
+                  static_cast<int>(sl::IMU_SAMPLING_RATE::HZ_200) == GST_ZEDSRC_IMU_RATE_200HZ &&
+                  static_cast<int>(sl::IMU_SAMPLING_RATE::HZ_400) == GST_ZEDSRC_IMU_RATE_400HZ &&
+                  static_cast<int>(sl::IMU_SAMPLING_RATE::OFF) == GST_ZEDSRC_IMU_RATE_OFF,
+              "GstZedSrcImuSamplingRate does not match sl::IMU_SAMPLING_RATE");
+static_assert(static_cast<int>(sl::ACCELEROMETER_RANGE::DEFAULT) ==
+                      GST_ZEDSRC_ACCEL_RANGE_DEFAULT &&
+                  static_cast<int>(sl::ACCELEROMETER_RANGE::G_3) == GST_ZEDSRC_ACCEL_RANGE_3G &&
+                  static_cast<int>(sl::ACCELEROMETER_RANGE::G_6) == GST_ZEDSRC_ACCEL_RANGE_6G &&
+                  static_cast<int>(sl::ACCELEROMETER_RANGE::G_12) == GST_ZEDSRC_ACCEL_RANGE_12G &&
+                  static_cast<int>(sl::ACCELEROMETER_RANGE::G_24) == GST_ZEDSRC_ACCEL_RANGE_24G,
+              "GstZedSrcAccelRange does not match sl::ACCELEROMETER_RANGE");
+static_assert(static_cast<int>(sl::GYROSCOPE_RANGE::DEFAULT) == GST_ZEDSRC_GYRO_RANGE_DEFAULT &&
+                  static_cast<int>(sl::GYROSCOPE_RANGE::DPS_250) == GST_ZEDSRC_GYRO_RANGE_250DPS &&
+                  static_cast<int>(sl::GYROSCOPE_RANGE::DPS_500) == GST_ZEDSRC_GYRO_RANGE_500DPS &&
+                  static_cast<int>(sl::GYROSCOPE_RANGE::DPS_1000) ==
+                      GST_ZEDSRC_GYRO_RANGE_1000DPS &&
+                  static_cast<int>(sl::GYROSCOPE_RANGE::DPS_2000) == GST_ZEDSRC_GYRO_RANGE_2000DPS,
+              "GstZedSrcGyroRange does not match sl::GYROSCOPE_RANGE");
+#endif
 
 //////////////// DEFAULT PARAMETERS
 /////////////////////////////////////////////////////////////////////////////
@@ -521,6 +588,10 @@ static_assert(static_cast<int>(sl::BODY_TRACKING_MODEL_GEN::GEN_1) == GST_ZEDSRC
 #define DEFAULT_PROP_DEPTH_MODE static_cast<gint>(sl::DEPTH_MODE::NONE)
 #define DEFAULT_PROP_DEPTH_PRECISION GST_ZEDSRC_DEPTH_PRECISION_FP16
 #define DEFAULT_PROP_ALLOW_DEPTH_CUDA_GRAPH FALSE
+#define DEFAULT_PROP_DEPTH_COMPUTE_DEVICE GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_AUTO
+#define DEFAULT_PROP_IMU_SAMPLING_RATE GST_ZEDSRC_IMU_RATE_DEFAULT
+#define DEFAULT_PROP_IMU_ACCEL_RANGE GST_ZEDSRC_ACCEL_RANGE_DEFAULT
+#define DEFAULT_PROP_IMU_GYRO_RANGE GST_ZEDSRC_GYRO_RANGE_DEFAULT
 #define DEFAULT_PROP_COORD_SYS static_cast<gint>(sl::COORDINATE_SYSTEM::IMAGE)
 #define DEFAULT_PROP_DIS_SELF_CALIB FALSE
 #define DEFAULT_PROP_DEPTH_STAB 1
@@ -631,6 +702,7 @@ static_assert(static_cast<int>(sl::BODY_TRACKING_MODEL_GEN::GEN_1) == GST_ZEDSRC
 #define DEFAULT_PROP_WHITEBALANCE 4600
 #define DEFAULT_PROP_WHITEBALANCE_AUTO 1
 #define DEFAULT_PROP_LEDSTATUS 1
+#define DEFAULT_PROP_COLOR_CORRECTION_MATRIX ""
 
 // SVO RECORDING
 #define DEFAULT_PROP_SVO_REC_ENABLE FALSE
@@ -999,10 +1071,18 @@ static GType gst_zedsrc_depth_precision_get_type(void) {
     if (!zedsrc_depth_precision_type) {
         static GEnumValue pattern_types[] = {
             {GST_ZEDSRC_DEPTH_PRECISION_FP16, "Default precision", "FP16"},
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+            {GST_ZEDSRC_DEPTH_PRECISION_INT8,
+             "8-bit inference, faster and lighter at an accuracy cost, for the NEURAL_LIGHT, "
+             "NEURAL, NEURAL_PLUS and NEURAL_MAX depth modes (FP8 on the GPUs that support it). "
+             "Falls back to FP16 when not supported",
+             "INT8"},
+#else
             {GST_ZEDSRC_DEPTH_PRECISION_INT8,
              "Faster and lighter at a small accuracy cost. NEURAL depth mode only, falls back to "
              "FP16 when not supported",
              "INT8"},
+#endif
             {0, NULL, NULL},
         };
 
@@ -1022,6 +1102,12 @@ static GType gst_zedsrc_compute_pref_get_type(void) {
             {GST_ZEDSRC_COMPUTE_PREF_AUTO, "Let the ZED SDK choose", "AUTO"},
             {GST_ZEDSRC_COMPUTE_PREF_PREFER_CPU, "Keep the processing on the CPU", "PREFER_CPU"},
             {GST_ZEDSRC_COMPUTE_PREF_PREFER_GPU, "Use the GPU when it is faster", "PREFER_GPU"},
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+            {GST_ZEDSRC_COMPUTE_PREF_PREFER_ACCELERATORS,
+             "Experimental. Run part of the GEN_3 tracking on the PVA of a Jetson AGX Orin, Orin "
+             "NX or Thor, using less CPU (AUTO elsewhere)",
+             "PREFER_ACCELERATORS"},
+#endif
             {0, NULL, NULL},
         };
 
@@ -1032,12 +1118,109 @@ static GType gst_zedsrc_compute_pref_get_type(void) {
 }
 #endif
 
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+#define GST_TYPE_ZED_DEPTH_COMPUTE_DEVICE (gst_zedsrc_depth_compute_device_get_type())
+static GType gst_zedsrc_depth_compute_device_get_type(void) {
+    static GType zedsrc_depth_compute_device_type = 0;
+
+    if (!zedsrc_depth_compute_device_type) {
+        static GEnumValue pattern_types[] = {
+            {GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_AUTO,
+             "The processor that gives the best depth performance (currently the GPU)", "AUTO"},
+            {GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_GPU, "The GPU", "GPU"},
+            {GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_DLA,
+             "Experimental. NEURAL_LIGHT on a DLA of a Jetson AGX Orin or Orin NX with JetPack 6",
+             "DLA"},
+            {GST_ZEDSRC_DEPTH_COMPUTE_DEVICE_PVA,
+             "Experimental. NEURAL_LIGHT on the PVA of a Jetson AGX Orin, Orin NX (JetPack 6 and "
+             "7.2) or Thor",
+             "PVA"},
+            {0, NULL, NULL},
+        };
+
+        zedsrc_depth_compute_device_type =
+            g_enum_register_static("GstZedSrcDepthComputeDevice", pattern_types);
+    }
+
+    return zedsrc_depth_compute_device_type;
+}
+
+#define GST_TYPE_ZED_IMU_SAMPLING_RATE (gst_zedsrc_imu_sampling_rate_get_type())
+static GType gst_zedsrc_imu_sampling_rate_get_type(void) {
+    static GType zedsrc_imu_sampling_rate_type = 0;
+
+    if (!zedsrc_imu_sampling_rate_type) {
+        static GEnumValue pattern_types[] = {
+            {GST_ZEDSRC_IMU_RATE_DEFAULT, "Camera default (200 Hz on ZED X cameras)", "DEFAULT"},
+            {GST_ZEDSRC_IMU_RATE_200HZ, "200 Hz", "HZ_200"},
+            {GST_ZEDSRC_IMU_RATE_400HZ, "400 Hz (ZED X driver 1.5.0 or newer)", "HZ_400"},
+            {GST_ZEDSRC_IMU_RATE_OFF,
+             "The camera is opened without its IMU (requires sensors-required=false)", "OFF"},
+            {0, NULL, NULL},
+        };
+
+        zedsrc_imu_sampling_rate_type =
+            g_enum_register_static("GstZedSrcImuSamplingRate", pattern_types);
+    }
+
+    return zedsrc_imu_sampling_rate_type;
+}
+
+#define GST_TYPE_ZED_ACCEL_RANGE (gst_zedsrc_accel_range_get_type())
+static GType gst_zedsrc_accel_range_get_type(void) {
+    static GType zedsrc_accel_range_type = 0;
+
+    if (!zedsrc_accel_range_type) {
+        static GEnumValue pattern_types[] = {
+            {GST_ZEDSRC_ACCEL_RANGE_DEFAULT, "Camera default (+/-12 g on ZED X cameras)",
+             "DEFAULT"},
+            {GST_ZEDSRC_ACCEL_RANGE_3G, "+/-3 g", "G_3"},
+            {GST_ZEDSRC_ACCEL_RANGE_6G, "+/-6 g", "G_6"},
+            {GST_ZEDSRC_ACCEL_RANGE_12G, "+/-12 g", "G_12"},
+            {GST_ZEDSRC_ACCEL_RANGE_24G, "+/-24 g", "G_24"},
+            {0, NULL, NULL},
+        };
+
+        zedsrc_accel_range_type = g_enum_register_static("GstZedSrcAccelRange", pattern_types);
+    }
+
+    return zedsrc_accel_range_type;
+}
+
+#define GST_TYPE_ZED_GYRO_RANGE (gst_zedsrc_gyro_range_get_type())
+static GType gst_zedsrc_gyro_range_get_type(void) {
+    static GType zedsrc_gyro_range_type = 0;
+
+    if (!zedsrc_gyro_range_type) {
+        static GEnumValue pattern_types[] = {
+            {GST_ZEDSRC_GYRO_RANGE_DEFAULT, "Camera default (+/-1000 deg/s on ZED X cameras)",
+             "DEFAULT"},
+            {GST_ZEDSRC_GYRO_RANGE_250DPS, "+/-250 deg/s", "DPS_250"},
+            {GST_ZEDSRC_GYRO_RANGE_500DPS, "+/-500 deg/s", "DPS_500"},
+            {GST_ZEDSRC_GYRO_RANGE_1000DPS, "+/-1000 deg/s", "DPS_1000"},
+            {GST_ZEDSRC_GYRO_RANGE_2000DPS, "+/-2000 deg/s", "DPS_2000"},
+            {0, NULL, NULL},
+        };
+
+        zedsrc_gyro_range_type = g_enum_register_static("GstZedSrcGyroRange", pattern_types);
+    }
+
+    return zedsrc_gyro_range_type;
+}
+#endif
+
 #define GST_TYPE_ZED_DEPTH_MODE (gst_zedsrc_depth_mode_get_type())
 static GType gst_zedsrc_depth_mode_get_type(void) {
     static GType zedsrc_depth_mode_type = 0;
 
     if (!zedsrc_depth_mode_type) {
         static GEnumValue pattern_types[] = {
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+            {static_cast<gint>(sl::DEPTH_MODE::NEURAL_MAX),
+             "Most accurate Neural disparity estimation, requires AI module. For high-end GPUs "
+             "(e.g. Jetson AGX Thor) or SVO processing",
+             "NEURAL_MAX"},
+#endif
             {static_cast<gint>(sl::DEPTH_MODE::NEURAL_PLUS),
              "More accurate Neural disparity estimation, Requires AI module.", "NEURAL_PLUS"},
             {static_cast<gint>(sl::DEPTH_MODE::NEURAL),
@@ -1287,6 +1470,18 @@ static void gst_zedsrc_class_init(GstZedSrcClass *klass) {
                              "its computation once, at the cost of a larger share of the GPU",
                              DEFAULT_PROP_ALLOW_DEPTH_CUDA_GRAPH,
                              (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+#endif
+
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+    g_object_class_install_property(
+        gobject_class, PROP_DEPTH_COMPUTE_DEVICE,
+        g_param_spec_enum("depth-compute-device", "Depth Compute Device",
+                          "Processor that runs the NEURAL depth network. DLA and PVA "
+                          "(experimental) run the NEURAL_LIGHT depth mode on an accelerator of a "
+                          "Jetson to leave the GPU to the application, and fall back to the GPU "
+                          "where they cannot be used",
+                          GST_TYPE_ZED_DEPTH_COMPUTE_DEVICE, DEFAULT_PROP_DEPTH_COMPUTE_DEVICE,
+                          (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
 #endif
 
     g_object_class_install_property(
@@ -1825,6 +2020,18 @@ static void gst_zedsrc_class_init(GstZedSrcClass *klass) {
         g_param_spec_boolean("ctrl-led-status", "Camera control: led status", "Camera LED on/off",
                              DEFAULT_PROP_LEDSTATUS,
                              (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+    g_object_class_install_property(
+        gobject_class, PROP_COLOR_CORRECTION_MATRIX,
+        g_param_spec_string("ctrl-color-correction-matrix",
+                            "Camera control: color correction matrix",
+                            "3x3 matrix converting the sensor RGB values to linear sRGB, row by "
+                            "row: 9 numbers separated by spaces or commas. Empty for the color "
+                            "correction of the camera. ZED X cameras, can be changed while "
+                            "playing",
+                            DEFAULT_PROP_COLOR_CORRECTION_MATRIX,
+                            (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+#endif
 
     // SVO Recording properties
     g_object_class_install_property(
@@ -1875,6 +2082,33 @@ static void gst_zedsrc_class_init(GstZedSrcClass *klass) {
         g_param_spec_boolean("sensors-required", "Sensors Required", "Sensors Required",
                              DEFAULT_PROP_SENSORS_REQUIRED,
                              (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+    g_object_class_install_property(
+        gobject_class, PROP_IMU_SAMPLING_RATE,
+        g_param_spec_enum("imu-sampling-rate", "IMU Sampling Rate",
+                          "IMU sampling rate of the ZED X family cameras (the others keep their "
+                          "default). OFF opens the camera without its IMU",
+                          GST_TYPE_ZED_IMU_SAMPLING_RATE, DEFAULT_PROP_IMU_SAMPLING_RATE,
+                          (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+
+    g_object_class_install_property(
+        gobject_class, PROP_IMU_ACCEL_RANGE,
+        g_param_spec_enum("imu-accelerometer-range", "IMU Accelerometer Range",
+                          "Full-scale range of the accelerometer of the ZED X family cameras, with "
+                          "ZED X driver 1.5.0 or newer: a smaller range gives a finer resolution, "
+                          "a larger one avoids saturation",
+                          GST_TYPE_ZED_ACCEL_RANGE, DEFAULT_PROP_IMU_ACCEL_RANGE,
+                          (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+
+    g_object_class_install_property(
+        gobject_class, PROP_IMU_GYRO_RANGE,
+        g_param_spec_enum("imu-gyroscope-range", "IMU Gyroscope Range",
+                          "Full-scale range of the gyroscope of the ZED X family cameras, with ZED "
+                          "X driver 1.5.0 or newer",
+                          GST_TYPE_ZED_GYRO_RANGE, DEFAULT_PROP_IMU_GYRO_RANGE,
+                          (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+#endif
 
     g_object_class_install_property(
         gobject_class, PROP_ENABLE_IMAGE_ENHANCEMENT,
@@ -2004,6 +2238,7 @@ static void gst_zedsrc_reset(GstZedSrc *src) {
     src->out_framesize = 0;
     src->is_started = FALSE;
     src->wait.camera_restarting = FALSE;
+    src->wait.fallback_reported = FALSE;
 
     src->last_frame_count = 0;
     src->total_dropped_frames = 0;
@@ -2041,6 +2276,7 @@ static void gst_zedsrc_init(GstZedSrc *src) {
     src->depth_max_dist = DEFAULT_PROP_DEPTH_MAX;
     src->depth_mode = DEFAULT_PROP_DEPTH_MODE;
     src->depth_precision = DEFAULT_PROP_DEPTH_PRECISION;
+    src->depth_compute_device = DEFAULT_PROP_DEPTH_COMPUTE_DEVICE;
     src->allow_depth_cuda_graph = DEFAULT_PROP_ALLOW_DEPTH_CUDA_GRAPH;
     src->camera_disable_self_calib = DEFAULT_PROP_DIS_SELF_CALIB;
     src->depth_stabilization = DEFAULT_PROP_DEPTH_STAB;
@@ -2050,6 +2286,9 @@ static void gst_zedsrc_init(GstZedSrc *src) {
     src->sdk_verbose_log_file = g_string_new(DEFAULT_PROP_SDK_VERBOSE_LOG_FILE);
     src->optional_settings_path = g_string_new(DEFAULT_PROP_OPTIONAL_SETTINGS_PATH);
     src->sensors_required = DEFAULT_PROP_SENSORS_REQUIRED;
+    src->imu_sampling_rate = DEFAULT_PROP_IMU_SAMPLING_RATE;
+    src->imu_accel_range = DEFAULT_PROP_IMU_ACCEL_RANGE;
+    src->imu_gyro_range = DEFAULT_PROP_IMU_GYRO_RANGE;
     src->enable_image_enhancement = DEFAULT_PROP_ENABLE_IMAGE_ENHANCEMENT;
     src->open_timeout_sec = DEFAULT_PROP_OPEN_TIMEOUT_SEC;
     src->camera_recovery_timeout_sec = DEFAULT_PROP_CAMERA_RECOVERY_TIMEOUT_SEC;
@@ -2144,6 +2383,8 @@ static void gst_zedsrc_init(GstZedSrc *src) {
     src->whitebalance_temperature = DEFAULT_PROP_WHITEBALANCE;
     src->whitebalance_temperature_auto = DEFAULT_PROP_WHITEBALANCE_AUTO;
     src->led_status = DEFAULT_PROP_LEDSTATUS;
+    src->color_correction_matrix = g_string_new(DEFAULT_PROP_COLOR_CORRECTION_MATRIX);
+    src->ccm_updated = FALSE;
 
     // SVO Recording
     src->svo_rec_enable = DEFAULT_PROP_SVO_REC_ENABLE;
@@ -2588,6 +2829,26 @@ void gst_zedsrc_set_property(GObject *object, guint property_id, const GValue *v
     case PROP_NV12_RECTIFIED:
         src->nv12_rectified = g_value_get_boolean(value);
         break;
+    case PROP_DEPTH_COMPUTE_DEVICE:
+        src->depth_compute_device = g_value_get_enum(value);
+        break;
+    case PROP_IMU_SAMPLING_RATE:
+        src->imu_sampling_rate = g_value_get_enum(value);
+        break;
+    case PROP_IMU_ACCEL_RANGE:
+        src->imu_accel_range = g_value_get_enum(value);
+        break;
+    case PROP_IMU_GYRO_RANGE:
+        src->imu_gyro_range = g_value_get_enum(value);
+        break;
+    case PROP_COLOR_CORRECTION_MATRIX:
+        str = g_value_get_string(value);
+        GST_OBJECT_LOCK(src);
+        g_string_assign(src->color_correction_matrix, str ? str : "");
+        // Applied by the streaming thread, or by start()
+        src->ccm_updated = TRUE;
+        GST_OBJECT_UNLOCK(src);
+        break;
     default:
         G_OBJECT_WARN_INVALID_PROPERTY_ID(object, property_id, pspec);
         break;
@@ -2957,6 +3218,23 @@ void gst_zedsrc_get_property(GObject *object, guint property_id, GValue *value, 
     case PROP_NV12_RECTIFIED:
         g_value_set_boolean(value, src->nv12_rectified);
         break;
+    case PROP_DEPTH_COMPUTE_DEVICE:
+        g_value_set_enum(value, src->depth_compute_device);
+        break;
+    case PROP_IMU_SAMPLING_RATE:
+        g_value_set_enum(value, src->imu_sampling_rate);
+        break;
+    case PROP_IMU_ACCEL_RANGE:
+        g_value_set_enum(value, src->imu_accel_range);
+        break;
+    case PROP_IMU_GYRO_RANGE:
+        g_value_set_enum(value, src->imu_gyro_range);
+        break;
+    case PROP_COLOR_CORRECTION_MATRIX:
+        GST_OBJECT_LOCK(src);
+        g_value_set_string(value, src->color_correction_matrix->str);
+        GST_OBJECT_UNLOCK(src);
+        break;
     default:
         G_OBJECT_WARN_INVALID_PROPERTY_ID(object, property_id, pspec);
         break;
@@ -3025,6 +3303,9 @@ void gst_zedsrc_finalize(GObject *object) {
     }
     if (src->svo_rec_filename) {
         g_string_free(src->svo_rec_filename, TRUE);
+    }
+    if (src->color_correction_matrix) {
+        g_string_free(src->color_correction_matrix, TRUE);
     }
 
     G_OBJECT_CLASS(gst_zedsrc_parent_class)->finalize(object);
@@ -3205,6 +3486,61 @@ static gboolean gst_zedsrc_calculate_caps(GstZedSrc *src) {
     return TRUE;
 }
 
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+// Applies the ctrl-color-correction-matrix property. An invalid text fails the start, and is
+// ignored with a warning while playing. A camera or an input that does not support it only gets a
+// warning when a matrix is set.
+static gboolean gst_zedsrc_apply_color_correction_matrix(GstZedSrc *src, gboolean at_start) {
+    GST_OBJECT_LOCK(src);
+    gchar *text = g_strdup(src->color_correction_matrix->str);
+    src->ccm_updated = FALSE;
+    GST_OBJECT_UNLOCK(src);
+
+    gboolean ok = TRUE;
+    gboolean use_camera_ccm = TRUE;
+    float coefficients[GST_ZED_CCM_SIZE];
+    if (!gst_zed_parse_color_correction_matrix(text, &use_camera_ccm, coefficients)) {
+        if (at_start) {
+            GST_ELEMENT_ERROR(src, RESOURCE, SETTINGS,
+                              ("Invalid ctrl-color-correction-matrix '%s': 9 numbers, row by row, "
+                               "or an empty text are expected",
+                               text),
+                              (NULL));
+            ok = FALSE;
+        } else {
+            GST_ELEMENT_WARNING(src, RESOURCE, SETTINGS,
+                                ("Invalid ctrl-color-correction-matrix '%s': 9 numbers, row by "
+                                 "row, or an empty text are expected. The matrix is unchanged",
+                                 text),
+                                (NULL));
+        }
+    } else if (at_start && use_camera_ccm) {
+        // The camera opens with its own color correction
+    } else if (!src->zed.isCameraSettingSupported(sl::VIDEO_SETTINGS::COLOR_CORRECTION_MATRIX)) {
+        if (!use_camera_ccm) {
+            GST_ELEMENT_WARNING(src, RESOURCE, SETTINGS,
+                                ("This camera does not support a color correction matrix: "
+                                 "ctrl-color-correction-matrix is ignored"),
+                                (NULL));
+        }
+    } else {
+        const sl::ERROR_CODE err =
+            gst_zed_set_color_correction_matrix(src->zed, use_camera_ccm, coefficients);
+        if (err != sl::ERROR_CODE::SUCCESS) {
+            GST_ELEMENT_WARNING(
+                src, RESOURCE, SETTINGS,
+                ("Failed to set the color correction matrix, '%s'", sl::toString(err).c_str()),
+                ("%s", sl::toVerbose(err).c_str()));
+        } else {
+            GST_INFO_OBJECT(src, " * Color correction matrix: %s",
+                            use_camera_ccm ? "camera default" : text);
+        }
+    }
+    g_free(text);
+    return ok;
+}
+#endif
+
 static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
     GstZedSrc *src = GST_ZED_SRC(bsrc);
     sl::ERROR_CODE ret;
@@ -3228,6 +3564,12 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
     }
     g_mutex_unlock(&src->close_lock);
 #endif
+    // A start that failed after open() leaves the camera open (GstBaseSrc does not call stop()),
+    // and since ZED SDK 5.6 open() fails on an opened camera instead of closing it
+    if (src->zed.isOpened()) {
+        GST_INFO_OBJECT(src, "Closing the camera left open by a failed start");
+        src->zed.close();
+    }
 
     // ----> Set init parameters
     sl::InitParameters init_params;
@@ -3327,6 +3669,21 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
     GST_INFO(" * Allow Depth CUDA Graph: %s",
              (init_params.allow_depth_cuda_graph ? "TRUE" : "FALSE"));
 #endif
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+    init_params.depth_compute_device =
+        static_cast<sl::DEPTH_COMPUTE_DEVICE>(src->depth_compute_device);
+    GST_INFO(" * Depth Compute Device: %s", sl::toString(init_params.depth_compute_device).c_str());
+    // The DLA only runs the NEURAL_LIGHT depth mode
+    if (init_params.depth_compute_device == sl::DEPTH_COMPUTE_DEVICE::DLA &&
+        init_params.depth_mode != sl::DEPTH_MODE::NEURAL_LIGHT &&
+        init_params.depth_mode != sl::DEPTH_MODE::NONE) {
+        GST_ELEMENT_ERROR(src, RESOURCE, SETTINGS,
+                          ("depth-compute-device=DLA only runs the NEURAL_LIGHT depth mode, not %s",
+                           sl::toString(init_params.depth_mode).c_str()),
+                          (NULL));
+        return FALSE;
+    }
+#endif
     init_params.camera_disable_self_calib = src->camera_disable_self_calib == TRUE;
     GST_INFO(" * Disable self calibration: %s",
              (init_params.camera_disable_self_calib ? "TRUE" : "FALSE"));
@@ -3338,6 +3695,24 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
     GST_INFO(" * Optional Settings Path: %s", init_params.optional_settings_path.c_str());
     init_params.sensors_required = src->sensors_required == TRUE;
     GST_INFO(" * Sensors Required: %s", (init_params.sensors_required ? "TRUE" : "FALSE"));
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+    init_params.imu_sampling_rate = static_cast<sl::IMU_SAMPLING_RATE>(src->imu_sampling_rate);
+    GST_INFO(" * IMU Sampling Rate: %s", sl::toString(init_params.imu_sampling_rate).c_str());
+    init_params.imu_accelerometer_range =
+        static_cast<sl::ACCELEROMETER_RANGE>(src->imu_accel_range);
+    GST_INFO(" * IMU Accelerometer Range: %s",
+             sl::toString(init_params.imu_accelerometer_range).c_str());
+    init_params.imu_gyroscope_range = static_cast<sl::GYROSCOPE_RANGE>(src->imu_gyro_range);
+    GST_INFO(" * IMU Gyroscope Range: %s", sl::toString(init_params.imu_gyroscope_range).c_str());
+    if (init_params.imu_sampling_rate == sl::IMU_SAMPLING_RATE::OFF &&
+        init_params.sensors_required) {
+        GST_ELEMENT_ERROR(src, RESOURCE, SETTINGS,
+                          ("imu-sampling-rate=OFF opens the camera without its IMU: it requires "
+                           "sensors-required=false"),
+                          (NULL));
+        return FALSE;
+    }
+#endif
     init_params.enable_image_enhancement = src->enable_image_enhancement == TRUE;
     GST_INFO(" * Enable Image Enhancement: %s",
              (init_params.enable_image_enhancement ? "TRUE" : "FALSE"));
@@ -3392,14 +3767,80 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
     }
     // <---- Set init parameters
 
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+    // Checked before opening the camera, applied once it is open
+    {
+        gboolean use_camera_ccm = TRUE;
+        float coefficients[GST_ZED_CCM_SIZE];
+        GST_OBJECT_LOCK(src);
+        gchar *text = g_strdup(src->color_correction_matrix->str);
+        GST_OBJECT_UNLOCK(src);
+        const gboolean valid =
+            gst_zed_parse_color_correction_matrix(text, &use_camera_ccm, coefficients);
+        if (!valid) {
+            GST_ELEMENT_ERROR(src, RESOURCE, SETTINGS,
+                              ("Invalid ctrl-color-correction-matrix '%s': 9 numbers, row by row, "
+                               "or an empty text are expected",
+                               text),
+                              (NULL));
+        }
+        g_free(text);
+        if (!valid) {
+            return FALSE;
+        }
+    }
+#endif
+
     // ----> Open camera
     ret = src->zed.open(init_params);
 
     if (ret > sl::ERROR_CODE::SUCCESS) {
         GST_ELEMENT_ERROR(src, RESOURCE, NOT_FOUND,
-                          ("Failed to open camera, '%s'", sl::toString(ret).c_str()), (NULL));
+                          ("Failed to open camera, '%s' - %s", sl::toString(ret).c_str(),
+                           sl::toVerbose(ret).c_str()),
+                          (NULL));
         return FALSE;
+    } else if (ret < sl::ERROR_CODE::SUCCESS) {
+        // For example CONFIGURATION_FALLBACK: the depth runs on the GPU instead of the requested
+        // accelerator (depth-compute-device)
+        GST_ELEMENT_WARNING(src, RESOURCE, SETTINGS,
+                            ("The camera opened with a warning, '%s' - %s",
+                             sl::toString(ret).c_str(), sl::toVerbose(ret).c_str()),
+                            (NULL));
     }
+
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 5)
+    // The depth configuration actually used, which a fallback can change
+    if (init_params.depth_mode != sl::DEPTH_MODE::NONE) {
+        const sl::InitParameters used_params = src->zed.getInitParameters();
+        GST_INFO(" * Depth Precision in use: %s",
+                 (used_params.depth_precision == sl::DEPTH_PRECISION::FP16 ||
+                  used_params.depth_precision == sl::DEPTH_PRECISION::INT8)
+                     ? sl::toString(used_params.depth_precision).c_str()
+                     : "other");
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+        GST_INFO(" * Depth Compute Device in use: %s",
+                 sl::toString(used_params.depth_compute_device).c_str());
+#endif
+    }
+#endif
+
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+    // The IMU configuration in use: a camera or a ZED X driver that does not support the requested
+    // one keeps its default
+    if (src->imu_sampling_rate != 0 || src->imu_accel_range != 0 || src->imu_gyro_range != 0) {
+        auto sensors_conf = src->zed.getCameraInformation().sensors_configuration;
+        if (sensors_conf.isSensorAvailable(sl::SENSOR_TYPE::GYROSCOPE)) {
+            GST_INFO_OBJECT(src,
+                            " * IMU in use: %g Hz, accelerometer +/-%g m/s2, gyroscope +/-%g deg/s",
+                            sensors_conf.gyroscope_parameters.sampling_rate,
+                            sensors_conf.accelerometer_parameters.range.y,
+                            sensors_conf.gyroscope_parameters.range.y);
+        } else {
+            GST_INFO_OBJECT(src, " * IMU in use: none");
+        }
+    }
+#endif
     // <---- Open camera
 
     // ----> Camera Controls
@@ -3468,6 +3909,11 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
     }
     src->zed.setCameraSettings(sl::VIDEO_SETTINGS::LED_STATUS, src->led_status);
     GST_INFO(" * LED_STATUS: %s", (src->led_status ? "ON" : "OFF"));
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+    if (!gst_zedsrc_apply_color_correction_matrix(src, TRUE)) {
+        return FALSE;
+    }
+#endif
     // <---- Camera Controls
 
     // ----> Runtime parameters
@@ -3578,9 +4024,10 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
 
         ret = src->zed.enablePositionalTracking(pos_trk_params);
         if (ret != sl::ERROR_CODE::SUCCESS) {
-            GST_ELEMENT_ERROR(
-                src, RESOURCE, NOT_FOUND,
-                ("Failed to start positional tracking, '%s'", sl::toString(ret).c_str()), (NULL));
+            GST_ELEMENT_ERROR(src, RESOURCE, NOT_FOUND,
+                              ("Failed to start positional tracking, '%s' - %s",
+                               sl::toString(ret).c_str(), sl::toVerbose(ret).c_str()),
+                              (NULL));
             return FALSE;
         } else {
             GST_INFO("*** Positional Tracking enabled ***");
@@ -3701,11 +4148,13 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
         src->resolved_stream_type == GST_ZEDSRC_RAW_NV12_RIGHT) {
         sl::CameraInformation cam_info = src->zed.getCameraInformation();
         sl::MODEL model = cam_info.camera_model;
-        if (cam_info.input_type == sl::INPUT_TYPE::SVO ||
-            cam_info.input_type == sl::INPUT_TYPE::STREAM) {
+        // USB cameras have no native NV12 buffer either (retrieveImage() fails at the first frame,
+        // with INVALID_FUNCTION_CALL since ZED SDK 5.6)
+        if (cam_info.input_type != sl::INPUT_TYPE::GMSL) {
             GST_ELEMENT_ERROR(src, RESOURCE, SETTINGS,
                               ("NV12 zero-copy images are only available from a live GMSL camera, "
-                               "not from an SVO file or a stream, use a BGRA stream type"),
+                               "not from a USB camera, an SVO file or a stream, use a BGRA stream "
+                               "type"),
                               (NULL));
             return FALSE;
         }
@@ -3907,6 +4356,16 @@ static void gst_zedsrc_setup_runtime_parameters(GstZedSrc *src,
     zedRtParams.enable_fill_mode = src->fill_mode;
     zedRtParams.remove_saturated_areas = src->remove_saturated_areas == TRUE;
 
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+    // Runtime color correction matrix
+    GST_OBJECT_LOCK(src);
+    const gboolean ccm_updated = src->ccm_updated;
+    GST_OBJECT_UNLOCK(src);
+    if (ccm_updated) {
+        gst_zedsrc_apply_color_correction_matrix(src, FALSE);
+    }
+#endif
+
     // Runtime exposure control
     if (src->exposure_gain_updated) {
         if (src->aec_agc == FALSE) {
@@ -3998,9 +4457,16 @@ static void gst_zedsrc_attach_metadata(GstZedSrc *src, GstBuffer *buf, GstClockT
     // <---- Positional Tracking
 
     // ----> Sensors metadata
-    if (src->zed.getCameraInformation().camera_model != sl::MODEL::ZED) {
+    if (cam_info.camera_model != sl::MODEL::ZED) {
         sens.sens_avail = TRUE;
         sens.imu.imu_avail = TRUE;
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 6)
+        // With imu-sampling-rate=OFF, the ZED X family cameras are opened without their IMU
+        if (src->imu_sampling_rate == GST_ZEDSRC_IMU_RATE_OFF &&
+            !cam_info.sensors_configuration.isSensorAvailable(sl::SENSOR_TYPE::GYROSCOPE)) {
+            sens.imu.imu_avail = FALSE;
+        }
+#endif
 
         sl::SensorsData sens_data;
         src->zed.getSensorsData(sens_data, sl::TIME_REFERENCE::IMAGE);
@@ -4012,7 +4478,7 @@ static void gst_zedsrc_attach_metadata(GstZedSrc *src, GstBuffer *buf, GstClockT
         sens.imu.gyro[1] = sens_data.imu.angular_velocity.y;
         sens.imu.gyro[2] = sens_data.imu.angular_velocity.z;
 
-        if (src->zed.getCameraInformation().camera_model != sl::MODEL::ZED_M) {
+        if (cam_info.camera_model != sl::MODEL::ZED_M) {
             sens.mag.mag_avail = TRUE;
             sens.mag.mag[0] = sens_data.magnetometer.magnetic_field_calibrated.x;
             sens.mag.mag[1] = sens_data.magnetometer.magnetic_field_calibrated.y;

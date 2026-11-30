@@ -67,6 +67,7 @@ struct _GstZedSrc {
     gint depth_mode;   // Depth mode [enum]
     gint depth_precision;   // sl::DEPTH_PRECISION depth_precision
     gboolean allow_depth_cuda_graph;
+    gint depth_compute_device;   // sl::DEPTH_COMPUTE_DEVICE depth_compute_device
     gboolean camera_disable_self_calib;
     gint depth_stabilization;
     gint coord_sys;
@@ -80,6 +81,9 @@ struct _GstZedSrc {
     GString *sdk_verbose_log_file;
     GString *optional_settings_path;
     gboolean sensors_required;
+    gint imu_sampling_rate;   // sl::IMU_SAMPLING_RATE imu_sampling_rate
+    gint imu_accel_range;     // sl::ACCELEROMETER_RANGE imu_accelerometer_range
+    gint imu_gyro_range;      // sl::GYROSCOPE_RANGE imu_gyroscope_range
     gboolean enable_image_enhancement;
     gfloat open_timeout_sec;
     gfloat camera_recovery_timeout_sec;   // How long to wait for a restarting camera, 0: no wait
@@ -177,6 +181,10 @@ struct _GstZedSrc {
     gint whitebalance_temperature;
     gboolean whitebalance_temperature_auto;
     gboolean led_status;
+    // Color correction matrix: "" for the one of the camera, or 9 numbers. Protected by the object
+    // lock, it can be changed while playing: ccm_updated asks the streaming thread to apply it
+    GString *color_correction_matrix;
+    gboolean ccm_updated;
 
     // SVO Recording (runtime)
     gboolean svo_rec_enable;

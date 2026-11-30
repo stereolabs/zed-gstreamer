@@ -1,6 +1,34 @@
 LATEST CHANGES
 ==============
 
+ZED SDK v5.6
+--------------
+- Add support for the ZED SDK v5.6 features. They are available when building with ZED SDK v5.6 or newer;
+  older ZED SDK v5 versions are still supported, without them.
+- Add the `NEURAL_MAX` depth mode to the `depth-mode` property of `zedsrc`: the most accurate NEURAL depth, for
+  high-end GPUs such as Jetson AGX Thor or for SVO processing. `depth-precision=INT8` now applies to the `NEURAL_LIGHT`,
+  `NEURAL`, `NEURAL_PLUS` and `NEURAL_MAX` depth modes
+- Add new property `depth-compute-device` to `zedsrc` (experimental) to run the `NEURAL_LIGHT` depth on the DLA or the
+  PVA of a Jetson and leave the GPU to the application. Where the accelerator cannot be used, the depth runs on the GPU
+  and a warning is posted on the bus. The DLA only runs `NEURAL_LIGHT`: another depth mode is reported as an error
+- Add `PREFER_ACCELERATORS` (experimental) to the `positional-tracking-compute-preference` property of `zedsrc`: the
+  GEN_3 positional tracking runs part of its work on the PVA of a Jetson, using less CPU
+- Add new properties `imu-sampling-rate`, `imu-accelerometer-range` and `imu-gyroscope-range` to `zedsrc` and
+  `zedxonesrc` to set the IMU of the ZED X family cameras (400 Hz, full-scale ranges, or no IMU at all with `OFF`).
+  The ZED metadata reports the IMU as unavailable when the camera is opened without it
+- Add new property `ctrl-color-correction-matrix` to `zedsrc` and `zedxonesrc` to apply your own color correction matrix
+  on ZED X cameras, at start or while playing
+- Fix starting `zedsrc` or `zedxonesrc` again after a start that failed once the camera was open (for example a missing
+  area file): with ZED SDK v5.6 the camera could no longer be opened until the element was destroyed
+- The warnings returned when the camera opens, such as the fallback of the depth to the GPU, are now posted on the bus,
+  and the error message of a failed open explains the error, for example a missing AI model that could not be
+  downloaded
+- A fallback of the configuration while streaming is posted once on the bus
+- The NV12 zero-copy stream types of `zedsrc` now report a clear error at start with a USB camera, which has no NV12
+  zero-copy images, instead of failing at the first frame
+- The error of a failed positional tracking start explains the error, for example an area file given while
+  `enable-area-memory` is false, which the GEN_3 positional tracking rejects since ZED SDK v5.6
+
 ZED SDK v5.5
 --------------
 - Add support for the ZED SDK v5.5 features. They are available when building with ZED SDK v5.5 or newer;

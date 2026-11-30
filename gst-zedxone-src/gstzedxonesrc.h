@@ -100,6 +100,11 @@ struct _GstZedXOneSrc {
     gint _digitalGainRange_max;   // Maximum value for Automatic Digital Gain [1,256]
 
     gint _denoising;   // Image Denoising [0,100]
+    GString *_colorCorrectionMatrix;   // "" for the one of the camera, or 9 numbers
+
+    gint _imuSamplingRate;   // sl::IMU_SAMPLING_RATE [enum]
+    gint _imuAccelRange;     // sl::ACCELEROMETER_RANGE [enum]
+    gint _imuGyroRange;      // sl::GYROSCOPE_RANGE [enum]
 
     gboolean _outputRectifiedImage;   // Output rectified image (FALSE for custom optics)
 

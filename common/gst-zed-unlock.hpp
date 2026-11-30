@@ -38,6 +38,7 @@ typedef struct {
     gboolean stop_requested;      // Set by unlock(), cleared by unlock_stop()
     guint unlock_count;           // Incremented by unlock()
     gboolean camera_restarting;   // Streaming thread only: grab() reports a camera restart
+    gboolean fallback_reported;   // Streaming thread only: grab() reported a configuration fallback
 } GstZedWait;
 
 static inline void gst_zed_wait_init(GstZedWait *wait) {
@@ -46,6 +47,7 @@ static inline void gst_zed_wait_init(GstZedWait *wait) {
     wait->stop_requested = FALSE;
     wait->unlock_count = 0;
     wait->camera_restarting = FALSE;
+    wait->fallback_reported = FALSE;
 }
 
 static inline void gst_zed_wait_clear(GstZedWait *wait) {
@@ -165,7 +167,17 @@ static inline GstFlowReturn gst_zed_grab(GstElement *element, GstZedWait *wait, 
             return GST_FLOW_ERROR;
         }
 
-        // SUCCESS, or a warning (negative code) that comes with a new image
+        // SUCCESS, or a warning (negative code) that comes with a new image.
+        // CONFIGURATION_FALLBACK: the ZED SDK could not keep the configuration it opened with and
+        // goes on with another one: reported once per run
+        if (ret == sl::ERROR_CODE::CONFIGURATION_FALLBACK && !wait->fallback_reported) {
+            wait->fallback_reported = TRUE;
+            GST_ELEMENT_WARNING(
+                element, RESOURCE, SETTINGS,
+                ("The camera goes on with a fallback configuration, for example "
+                 "the depth computed on the GPU instead of an accelerator"),
+                ("grab: '%s' - %s", sl::toString(ret).c_str(), sl::toVerbose(ret).c_str()));
+        }
         if (wait->camera_restarting) {
             wait->camera_restarting = FALSE;
             GST_ELEMENT_INFO(element, RESOURCE, READ, ("The camera is back, the stream resumes"),
