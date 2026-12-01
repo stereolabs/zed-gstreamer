@@ -26,6 +26,8 @@
 
 #include "sl/CameraOne.hpp"
 
+#include "common/gst-zed-unlock.hpp"
+
 G_BEGIN_DECLS
 
 #define GST_TYPE_ZED_X_ONE_SRC (gst_zedxonesrc_get_type())
@@ -45,8 +47,8 @@ struct _GstZedXOneSrc {
     // ZED X One camera object
     std::unique_ptr<sl::CameraOne> _zed;   // ZED X One object
 
-    gboolean _isStarted;       // grab started flag
-    gboolean _stopRequested;   // stop request flagout_framesize
+    gboolean _isStarted;   // grab started flag
+    GstZedWait _wait;      // What create() waits for, ended by unlock()
 
     // ----> Properties
     gint _cameraResolution;            // Camera resolution [enum]
@@ -73,6 +75,7 @@ struct _GstZedXOneSrc {
     GString *_sdkLogFile;      // SDK Log file path
     GString *_settingsPath;    // Settings file path
     gboolean _asyncRecovery;   // Async grab camera recovery
+    gfloat _cameraRecoveryTimeout_sec;   // How long to wait for a restarting camera, 0: no wait
 
     gint _saturation;   // Image Saturation
     gint _sharpness;    // Image Sharpness
@@ -112,6 +115,14 @@ struct _GstZedXOneSrc {
 
     GstCaps *_caps;        // Stream caps
     guint _outFramesize;   // Output frame size in byte
+
+#ifdef SL_ENABLE_ADVANCED_CAPTURE_API
+    // Raw NV12 buffers point into the camera capture buffers: the camera is only closed once the
+    // ones still used downstream are released
+    gint _rawBuffersInUse;
+    gboolean _closePending;
+    GMutex _closeLock;
+#endif
 };
 
 struct _GstZedXOneSrcClass {

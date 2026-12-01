@@ -31,15 +31,27 @@
 #endif
 #endif
 
+// Defined before the element header, so that the waits it includes log in the element category
+GST_DEBUG_CATEGORY_STATIC(gst_zedsrc_debug);
+#define GST_CAT_DEFAULT gst_zedsrc_debug
+
 #include "gst-zed-meta/gstzedmeta.h"
 #include "gstzedsrc.h"
+
+// Features added after the oldest supported ZED SDK version are only built when available
+#define GST_ZEDSRC_SDK_AT_LEAST(major, minor)                                                      \
+    (ZED_SDK_MAJOR_VERSION > (major) ||                                                            \
+     (ZED_SDK_MAJOR_VERSION == (major) && ZED_SDK_MINOR_VERSION >= (minor)))
+
+// Rectified NV12 zero-copy frames, copied into our own surfaces (see nv12_rectified)
+#if defined(SL_ENABLE_ADVANCED_CAPTURE_API) && defined(HAVE_NVBUFSURFTRANSFORM) &&                \
+    GST_ZEDSRC_SDK_AT_LEAST(5, 5)
+#define GST_ZEDSRC_HAVE_RECTIFIED_NV12
+#endif
 
 // AI Module
 #define OD_INSTANCE_MODULE_ID 0
 #define BT_INSTANCE_MODULE_ID 1
-
-GST_DEBUG_CATEGORY_STATIC(gst_zedsrc_debug);
-#define GST_CAT_DEFAULT gst_zedsrc_debug
 
 // Additional debug categories for subsystems
 GST_DEBUG_CATEGORY_STATIC(gst_zedsrc_tracking_debug);
@@ -70,15 +82,30 @@ static GstFlowReturn gst_zedsrc_fill(GstPushSrc *src, GstBuffer *buf);
 static GstFlowReturn gst_zedsrc_create(GstPushSrc *src, GstBuffer **buf);
 
 #ifdef HAVE_NVBUFSURFTRANSFORM
+// Destination surfaces of the NV12 stereo side-by-side composition and of the rectified NV12
+// copies.
+//
+// A surface that went downstream is never destroyed while downstream holds it, nor replaced by a
+// temporary one. NVIDIA hardware elements keep their own mapping of each NvBufSurface they
+// receive: on Jetson Thor, destroying a surface the encoder has seen and creating new ones makes
+// the encoder access freed memory, which breaks every CUDA context of the process (error 700 in
+// the ZED SDK, zed-gstreamer#102), and nvjpegenc reports "Surface not registered". So when
+// downstream holds every surface (for example while GstRTSPServer blocks the stream during media
+// preparation), create() waits for one to come back.
 typedef struct {
     GstZedSrc *src;
-    NvBufSurface *surf;
     gint pool_index;
 } StereoSbsWrappedCtx;
 
 static void gst_zedsrc_stereo_sbs_release_slot(GstZedSrc *src, gint pool_index) {
     if (pool_index >= 0 && pool_index < GST_ZEDSRC_STEREO_SBS_POOL_SIZE) {
         g_atomic_int_set(&src->stereo_sbs_pool_in_use[pool_index], 0);
+
+        // Wakes up create() if it waits for a surface
+        g_mutex_lock(&src->wait.lock);
+        src->stereo_sbs_release_count++;
+        g_cond_broadcast(&src->wait.cond);
+        g_mutex_unlock(&src->wait.lock);
     }
 }
 
@@ -118,63 +145,93 @@ static void gst_zedsrc_stereo_sbs_pool_cleanup(GstZedSrc *src, gboolean force) {
     }
 }
 
-static NvBufSurface *gst_zedsrc_stereo_sbs_pool_acquire(GstZedSrc *src, guint32 width,
-                                                        guint32 height, gint gpu_id, gint mem_type,
-                                                        gint layout, gint color_format,
+// Takes a free surface of the pool, waiting for downstream to release one when it holds them all
+// (see above). Returns GST_FLOW_FLUSHING if the element is unlocked while waiting.
+static GstFlowReturn gst_zedsrc_stereo_sbs_pool_acquire(GstZedSrc *src, guint unlock_count,
+                                                        guint32 width, guint32 height, gint gpu_id,
+                                                        gint mem_type, gint layout,
+                                                        gint color_format, NvBufSurface **out_surf,
                                                         gint *pool_index) {
+    *out_surf = NULL;
     *pool_index = -1;
 
-    gboolean configured = (src->stereo_sbs_pool_width != 0 && src->stereo_sbs_pool_height != 0);
-    gboolean matches =
-        configured && src->stereo_sbs_pool_width == width &&
-        src->stereo_sbs_pool_height == height && src->stereo_sbs_pool_gpu_id == gpu_id &&
-        src->stereo_sbs_pool_mem_type == mem_type && src->stereo_sbs_pool_layout == layout &&
-        src->stereo_sbs_pool_color_format == color_format;
+    gboolean waited = FALSE;
+    for (;;) {
+        // Read before looking at the pool, so that a release from now on ends the wait below
+        g_mutex_lock(&src->wait.lock);
+        const guint release_count = src->stereo_sbs_release_count;
+        g_mutex_unlock(&src->wait.lock);
 
-    if (!matches) {
-        gst_zedsrc_stereo_sbs_pool_cleanup(src, FALSE);
-        if (gst_zedsrc_stereo_sbs_pool_any_in_use(src)) {
-            return NULL;
-        }
+        gboolean configured =
+            (src->stereo_sbs_pool_width != 0 && src->stereo_sbs_pool_height != 0);
+        gboolean matches =
+            configured && src->stereo_sbs_pool_width == width &&
+            src->stereo_sbs_pool_height == height && src->stereo_sbs_pool_gpu_id == gpu_id &&
+            src->stereo_sbs_pool_mem_type == mem_type && src->stereo_sbs_pool_layout == layout &&
+            src->stereo_sbs_pool_color_format == color_format;
 
-        src->stereo_sbs_pool_width = width;
-        src->stereo_sbs_pool_height = height;
-        src->stereo_sbs_pool_gpu_id = gpu_id;
-        src->stereo_sbs_pool_mem_type = mem_type;
-        src->stereo_sbs_pool_layout = layout;
-        src->stereo_sbs_pool_color_format = color_format;
-    }
-
-    for (gint i = 0; i < GST_ZEDSRC_STEREO_SBS_POOL_SIZE; ++i) {
-        if (!g_atomic_int_compare_and_exchange(&src->stereo_sbs_pool_in_use[i], 0, 1)) {
-            continue;
-        }
-
-        NvBufSurface *surf = static_cast<NvBufSurface *>(src->stereo_sbs_pool[i]);
-        if (!surf) {
-            NvBufSurfaceCreateParams create_params = {0};
-            create_params.gpuId = gpu_id;
-            create_params.width = width;
-            create_params.height = height;
-            create_params.size = 0;
-            create_params.isContiguous = true;
-            create_params.colorFormat = static_cast<NvBufSurfaceColorFormat>(color_format);
-            create_params.layout = static_cast<NvBufSurfaceLayout>(layout);
-            create_params.memType = static_cast<NvBufSurfaceMemType>(mem_type);
-
-            if (NvBufSurfaceCreate(&surf, 1, &create_params) != 0 || !surf) {
-                g_atomic_int_set(&src->stereo_sbs_pool_in_use[i], 0);
-                continue;
+        if (!matches) {
+            // The surfaces of another format are destroyed once downstream released them all
+            gst_zedsrc_stereo_sbs_pool_cleanup(src, FALSE);
+            if (!gst_zedsrc_stereo_sbs_pool_any_in_use(src)) {
+                src->stereo_sbs_pool_width = width;
+                src->stereo_sbs_pool_height = height;
+                src->stereo_sbs_pool_gpu_id = gpu_id;
+                src->stereo_sbs_pool_mem_type = mem_type;
+                src->stereo_sbs_pool_layout = layout;
+                src->stereo_sbs_pool_color_format = color_format;
+                matches = TRUE;
             }
-
-            src->stereo_sbs_pool[i] = surf;
         }
 
-        *pool_index = i;
-        return surf;
-    }
+        if (matches) {
+            for (gint i = 0; i < GST_ZEDSRC_STEREO_SBS_POOL_SIZE; ++i) {
+                if (!g_atomic_int_compare_and_exchange(&src->stereo_sbs_pool_in_use[i], 0, 1)) {
+                    continue;
+                }
 
-    return NULL;
+                NvBufSurface *surf = static_cast<NvBufSurface *>(src->stereo_sbs_pool[i]);
+                if (!surf) {
+                    NvBufSurfaceCreateParams create_params = {0};
+                    create_params.gpuId = gpu_id;
+                    create_params.width = width;
+                    create_params.height = height;
+                    create_params.size = 0;
+                    create_params.isContiguous = true;
+                    create_params.colorFormat = static_cast<NvBufSurfaceColorFormat>(color_format);
+                    create_params.layout = static_cast<NvBufSurfaceLayout>(layout);
+                    create_params.memType = static_cast<NvBufSurfaceMemType>(mem_type);
+
+                    if (NvBufSurfaceCreate(&surf, 1, &create_params) != 0 || !surf) {
+                        g_atomic_int_set(&src->stereo_sbs_pool_in_use[i], 0);
+                        return GST_FLOW_ERROR;
+                    }
+
+                    src->stereo_sbs_pool[i] = surf;
+                }
+
+                *out_surf = surf;
+                *pool_index = i;
+                return GST_FLOW_OK;
+            }
+        }
+
+        if (!waited) {
+            GST_DEBUG_OBJECT(src, "All %d NV12 surfaces are held downstream, waiting",
+                             GST_ZEDSRC_STEREO_SBS_POOL_SIZE);
+            waited = TRUE;
+        }
+        g_mutex_lock(&src->wait.lock);
+        while (src->stereo_sbs_release_count == release_count &&
+               !gst_zed_wait_is_unlocked_locked(&src->wait, unlock_count)) {
+            g_cond_wait(&src->wait.cond, &src->wait.lock);
+        }
+        const gboolean unlocked = gst_zed_wait_is_unlocked_locked(&src->wait, unlock_count);
+        g_mutex_unlock(&src->wait.lock);
+        if (unlocked) {
+            return GST_FLOW_FLUSHING;
+        }
+    }
 }
 
 static void stereo_sbs_wrapped_buffer_destroy_notify(gpointer data) {
@@ -183,11 +240,7 @@ static void stereo_sbs_wrapped_buffer_destroy_notify(gpointer data) {
         return;
     }
 
-    if (ctx->pool_index >= 0) {
-        gst_zedsrc_stereo_sbs_release_slot(ctx->src, ctx->pool_index);
-    } else if (ctx->surf) {
-        NvBufSurfaceDestroy(ctx->surf);
-    }
+    gst_zedsrc_stereo_sbs_release_slot(ctx->src, ctx->pool_index);
 
     gst_object_unref(ctx->src);
     g_free(ctx);
@@ -299,6 +352,7 @@ enum {
     PROP_ENABLE_IMAGE_ENHANCEMENT,
     PROP_OPEN_TIMEOUT_SEC,
     PROP_ASYNC_GRAB_CAMERA_RECOVERY,
+    PROP_CAMERA_RECOVERY_TIMEOUT_SEC,
     PROP_GRAB_COMPUTE_CAPPING_FPS,
     PROP_ENABLE_IMAGE_VALIDITY_CHECK,
     PROP_ASYNC_IMAGE_RETRIEVAL,
@@ -312,6 +366,11 @@ enum {
     PROP_SVO_REC_ENABLE,
     PROP_SVO_REC_FILENAME,
     PROP_SVO_REC_COMPRESSION,
+    PROP_DEPTH_PRECISION,
+    PROP_ALLOW_DEPTH_CUDA_GRAPH,
+    PROP_POS_COMPUTE_PREF,
+    PROP_BT_MODEL_GEN,
+    PROP_NV12_RECTIFIED,
     N_PROPERTIES
 };
 
@@ -369,7 +428,9 @@ typedef enum {
     GST_ZEDSRC_OD_MULTI_CLASS_BOX_ACCURATE = 2,
     GST_ZEDSRC_OD_PERSON_HEAD_BOX_FAST = 3,
     GST_ZEDSRC_OD_PERSON_HEAD_BOX_ACCURATE = 4,
-    GST_ZEDSRC_OD_CUSTOM_YOLOLIKE_BOX_OBJECTS = 6
+    GST_ZEDSRC_OD_CUSTOM_YOLOLIKE_BOX_OBJECTS = 6,
+    GST_ZEDSRC_OD_CUSTOM_RFDETRLIKE_BOX_OBJECTS = 7,
+    GST_ZEDSRC_OD_CUSTOM_BOX_OBJECTS_AUTODETECT = 8
 } GstZedSrcOdModel;
 
 typedef enum {
@@ -404,6 +465,41 @@ typedef enum {
     GST_ZEDSRC_PT_GEN_3 = 2
 } GstZedSrcPtMode;
 
+// The values of the enums below match the ZED SDK ones (checked by the static_asserts)
+typedef enum {
+    GST_ZEDSRC_DEPTH_PRECISION_FP16 = 0,
+    GST_ZEDSRC_DEPTH_PRECISION_INT8 = 1
+} GstZedSrcDepthPrecision;
+
+typedef enum {
+    GST_ZEDSRC_COMPUTE_PREF_AUTO = 0,
+    GST_ZEDSRC_COMPUTE_PREF_PREFER_CPU = 1,
+    GST_ZEDSRC_COMPUTE_PREF_PREFER_GPU = 2
+} GstZedSrcComputePref;
+
+typedef enum { GST_ZEDSRC_BT_MODEL_GEN_1 = 0, GST_ZEDSRC_BT_MODEL_GEN_2 = 1 } GstZedSrcBtModelGen;
+
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 5)
+static_assert(static_cast<int>(sl::OBJECT_DETECTION_MODEL::CUSTOM_RFDETRLIKE_BOX_OBJECTS) ==
+                      GST_ZEDSRC_OD_CUSTOM_RFDETRLIKE_BOX_OBJECTS &&
+                  static_cast<int>(sl::OBJECT_DETECTION_MODEL::CUSTOM_BOX_OBJECTS_AUTODETECT) ==
+                      GST_ZEDSRC_OD_CUSTOM_BOX_OBJECTS_AUTODETECT,
+              "GstZedSrcOdModel does not match sl::OBJECT_DETECTION_MODEL");
+static_assert(static_cast<int>(sl::DEPTH_PRECISION::FP16) == GST_ZEDSRC_DEPTH_PRECISION_FP16 &&
+                  static_cast<int>(sl::DEPTH_PRECISION::INT8) == GST_ZEDSRC_DEPTH_PRECISION_INT8,
+              "GstZedSrcDepthPrecision does not match sl::DEPTH_PRECISION");
+static_assert(static_cast<int>(sl::COMPUTE_PREFERENCE::AUTO) == GST_ZEDSRC_COMPUTE_PREF_AUTO &&
+                  static_cast<int>(sl::COMPUTE_PREFERENCE::PREFER_CPU) ==
+                      GST_ZEDSRC_COMPUTE_PREF_PREFER_CPU &&
+                  static_cast<int>(sl::COMPUTE_PREFERENCE::PREFER_GPU) ==
+                      GST_ZEDSRC_COMPUTE_PREF_PREFER_GPU,
+              "GstZedSrcComputePref does not match sl::COMPUTE_PREFERENCE");
+static_assert(static_cast<int>(sl::BODY_TRACKING_MODEL_GEN::GEN_1) == GST_ZEDSRC_BT_MODEL_GEN_1 &&
+                  static_cast<int>(sl::BODY_TRACKING_MODEL_GEN::GEN_2) ==
+                      GST_ZEDSRC_BT_MODEL_GEN_2,
+              "GstZedSrcBtModelGen does not match sl::BODY_TRACKING_MODEL_GEN");
+#endif
+
 //////////////// DEFAULT PARAMETERS
 /////////////////////////////////////////////////////////////////////////////
 
@@ -419,9 +515,12 @@ typedef enum {
 #define DEFAULT_PROP_STREAM_IP ""
 #define DEFAULT_PROP_STREAM_PORT 30000
 #define DEFAULT_PROP_STREAM_TYPE -1  /* GST_ZEDSRC_STREAM_AUTO */
+#define DEFAULT_PROP_NV12_RECTIFIED FALSE
 #define DEFAULT_PROP_DEPTH_MIN 300.f
 #define DEFAULT_PROP_DEPTH_MAX 20000.f
 #define DEFAULT_PROP_DEPTH_MODE static_cast<gint>(sl::DEPTH_MODE::NONE)
+#define DEFAULT_PROP_DEPTH_PRECISION GST_ZEDSRC_DEPTH_PRECISION_FP16
+#define DEFAULT_PROP_ALLOW_DEPTH_CUDA_GRAPH FALSE
 #define DEFAULT_PROP_COORD_SYS static_cast<gint>(sl::COORDINATE_SYSTEM::IMAGE)
 #define DEFAULT_PROP_DIS_SELF_CALIB FALSE
 #define DEFAULT_PROP_DEPTH_STAB 1
@@ -433,6 +532,7 @@ typedef enum {
 #define DEFAULT_PROP_SENSORS_REQUIRED FALSE
 #define DEFAULT_PROP_ENABLE_IMAGE_ENHANCEMENT TRUE
 #define DEFAULT_PROP_OPEN_TIMEOUT_SEC 5.0f
+#define DEFAULT_PROP_CAMERA_RECOVERY_TIMEOUT_SEC 10.0f
 #define DEFAULT_PROP_ASYNC_GRAB_CAMERA_RECOVERY FALSE
 #define DEFAULT_PROP_GRAB_COMPUTE_CAPPING_FPS 0.0f
 #define DEFAULT_PROP_ENABLE_IMAGE_VALIDITY_CHECK TRUE
@@ -455,6 +555,7 @@ typedef enum {
 // POSITIONAL TRACKING
 #define DEFAULT_PROP_POS_TRACKING FALSE
 #define DEFAULT_PROP_PT_MODE GST_ZEDSRC_PT_GEN_1
+#define DEFAULT_PROP_PT_COMPUTE_PREF GST_ZEDSRC_COMPUTE_PREF_AUTO
 #define DEFAULT_PROP_CAMERA_STATIC FALSE
 #define DEFAULT_PROP_POS_AREA_FILE_PATH ""
 #define DEFAULT_PROP_POS_ENABLE_AREA_MEMORY TRUE
@@ -498,6 +599,7 @@ typedef enum {
 #define DEFAULT_PROP_BT_SEGM FALSE   // NOTE(Walter) for the future
 #define DEFAULT_PROP_BT_SYNC TRUE
 #define DEFAULT_PROP_BT_MODEL GST_ZEDSRC_BT_HUMAN_BODY_MEDIUM
+#define DEFAULT_PROP_BT_MODEL_GEN GST_ZEDSRC_BT_MODEL_GEN_2
 #define DEFAULT_PROP_BT_FORMAT GST_ZEDSRC_BT_BODY_34
 #define DEFAULT_PROP_BT_ALLOW_REDUCED_PRECISION_INFERENCE FALSE
 #define DEFAULT_PROP_BT_MAX_RANGE DEFAULT_PROP_DEPTH_MAX
@@ -757,6 +859,16 @@ static GType gst_zedsrc_od_model_get_type(void) {
              "For internal inference using your own custom YOLO-like model. "
              "Requires od-custom-onnx-file property to be set.",
              "Custom YOLO-like Box Objects"},
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 5)
+            {GST_ZEDSRC_OD_CUSTOM_RFDETRLIKE_BOX_OBJECTS,
+             "For internal inference using your own custom RF-DETR / DETR-like model "
+             "(two outputs, NMS-free). Requires od-custom-onnx-file property to be set.",
+             "Custom RF-DETR-like Box Objects"},
+            {GST_ZEDSRC_OD_CUSTOM_BOX_OBJECTS_AUTODETECT,
+             "For internal inference using your own custom ONNX model, auto-detecting "
+             "YOLO-like vs RF-DETR/DETR-like. Requires od-custom-onnx-file property to be set.",
+             "Custom Box Objects (auto-detect)"},
+#endif
             {0, NULL, NULL},
         };
 
@@ -858,6 +970,68 @@ static GType gst_zedsrc_bt_kp_select_get_type(void) {
     return zedsrc_bt_kp_select_type;
 }
 
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 5)
+#define GST_TYPE_ZED_BT_MODEL_GEN_TYPE (gst_zedsrc_bt_model_gen_get_type())
+static GType gst_zedsrc_bt_model_gen_get_type(void) {
+    static GType zedsrc_bt_model_gen_type = 0;
+
+    if (!zedsrc_bt_model_gen_type) {
+        static GEnumValue pattern_types[] = {
+            {GST_ZEDSRC_BT_MODEL_GEN_1, "Previous body tracking network", "GEN_1"},
+            {GST_ZEDSRC_BT_MODEL_GEN_2,
+             "More robust in crowded scenes and to unusual body orientations, detects people "
+             "further away. Used with the MEDIUM and ACCURATE models in BODY_18 and BODY_34 "
+             "formats, the other configurations fall back to GEN_1",
+             "GEN_2"},
+            {0, NULL, NULL},
+        };
+
+        zedsrc_bt_model_gen_type = g_enum_register_static("GstZedSrcBtModelGen", pattern_types);
+    }
+
+    return zedsrc_bt_model_gen_type;
+}
+
+#define GST_TYPE_ZED_DEPTH_PRECISION (gst_zedsrc_depth_precision_get_type())
+static GType gst_zedsrc_depth_precision_get_type(void) {
+    static GType zedsrc_depth_precision_type = 0;
+
+    if (!zedsrc_depth_precision_type) {
+        static GEnumValue pattern_types[] = {
+            {GST_ZEDSRC_DEPTH_PRECISION_FP16, "Default precision", "FP16"},
+            {GST_ZEDSRC_DEPTH_PRECISION_INT8,
+             "Faster and lighter at a small accuracy cost. NEURAL depth mode only, falls back to "
+             "FP16 when not supported",
+             "INT8"},
+            {0, NULL, NULL},
+        };
+
+        zedsrc_depth_precision_type =
+            g_enum_register_static("GstZedSrcDepthPrecision", pattern_types);
+    }
+
+    return zedsrc_depth_precision_type;
+}
+
+#define GST_TYPE_ZED_COMPUTE_PREF (gst_zedsrc_compute_pref_get_type())
+static GType gst_zedsrc_compute_pref_get_type(void) {
+    static GType zedsrc_compute_pref_type = 0;
+
+    if (!zedsrc_compute_pref_type) {
+        static GEnumValue pattern_types[] = {
+            {GST_ZEDSRC_COMPUTE_PREF_AUTO, "Let the ZED SDK choose", "AUTO"},
+            {GST_ZEDSRC_COMPUTE_PREF_PREFER_CPU, "Keep the processing on the CPU", "PREFER_CPU"},
+            {GST_ZEDSRC_COMPUTE_PREF_PREFER_GPU, "Use the GPU when it is faster", "PREFER_GPU"},
+            {0, NULL, NULL},
+        };
+
+        zedsrc_compute_pref_type = g_enum_register_static("GstZedSrcComputePref", pattern_types);
+    }
+
+    return zedsrc_compute_pref_type;
+}
+#endif
+
 #define GST_TYPE_ZED_DEPTH_MODE (gst_zedsrc_depth_mode_get_type())
 static GType gst_zedsrc_depth_mode_get_type(void) {
     static GType zedsrc_depth_mode_type = 0;
@@ -919,151 +1093,49 @@ static GType gst_zedsrc_3d_meas_ref_frame_get_type(void) {
 /* pad templates */
 static GstStaticPadTemplate gst_zedsrc_src_template = GST_STATIC_PAD_TEMPLATE(
     "src", GST_PAD_SRC, GST_PAD_ALWAYS,
-    GST_STATIC_CAPS(("video/x-raw, "   // Double stream VGA
-                     "format = (string)BGRA, "
-                     "width = (int)672, "
-                     "height = (int)752 , "
-                     "framerate = (fraction) { 15, 30, 60, 100 }"
-                     ";"
-                     "video/x-raw, "   // Double stream HD720
-                     "format = (string)BGRA, "
-                     "width = (int)1280, "
-                     "height = (int)1440, "
-                     "framerate = (fraction) { 15, 30, 60 }"
-                     ";"
-                     "video/x-raw, "   // Double stream HD1080
-                     "format = (string)BGRA, "
-                     "width = (int)1920, "
-                     "height = (int)2160, "
-                     "framerate = (fraction) { 15, 30, 60 }"
-                     ";"
-                     "video/x-raw, "   // Double stream HD2K
-                     "format = (string)BGRA, "
-                     "width = (int)2208, "
-                     "height = (int)2484, "
-                     "framerate = (fraction)15"
-                     ";"
-                     "video/x-raw, "   // Double stream HD1200 (GMSL2)
-                     "format = (string)BGRA, "
-                     "width = (int)1920, "
-                     "height = (int)2400, "
-                     "framerate = (fraction) { 15, 30, 60 }"
-                     ";"
-                     "video/x-raw, "   // Double stream SVGA (GMSL2)
-                     "format = (string)BGRA, "
-                     "width = (int)960, "
-                     "height = (int)1200, "
-                     "framerate = (fraction) { 15, 30, 60, 120 }"
-                     ";"
-                     "video/x-raw, "   // Color VGA
-                     "format = (string)BGRA, "
-                     "width = (int)672, "
-                     "height =  (int)376, "
-                     "framerate = (fraction) { 15, 30, 60, 100 }"
-                     ";"
-                     "video/x-raw, "   // Color HD720
-                     "format = (string)BGRA, "
-                     "width = (int)1280, "
-                     "height =  (int)720, "
-                     "framerate =  (fraction)  { 15, 30, 60}"
-                     ";"
-                     "video/x-raw, "   // Color HD1080
-                     "format = (string)BGRA, "
-                     "width = (int)1920, "
-                     "height = (int)1080, "
-                     "framerate = (fraction) { 15, 30, 60 }"
-                     ";"
-                     "video/x-raw, "   // Color HD2K
-                     "format = (string)BGRA, "
-                     "width = (int)2208, "
-                     "height = (int)1242, "
-                     "framerate = (fraction)15"
-                     ";"
-                     "video/x-raw, "   // Color HD1200 (GMSL2)
-                     "format = (string)BGRA, "
-                     "width = (int)1920, "
-                     "height = (int)1200, "
-                     "framerate = (fraction) { 15, 30, 60 }"
-                     ";"
-                     "video/x-raw, "   // Color SVGA (GMSL2)
-                     "format = (string)BGRA, "
-                     "width = (int)960, "
-                     "height = (int)600, "
-                     "framerate = (fraction) { 15, 30, 60, 120 }"
-                     ";"
-                     "video/x-raw, "   // Depth VGA
-                     "format = (string)GRAY16_LE, "
-                     "width = (int)672, "
-                     "height =  (int)376, "
-                     "framerate = (fraction) { 15, 30, 60, 100 }"
-                     ";"
-                     "video/x-raw, "   // Depth HD720
-                     "format = (string)GRAY16_LE, "
-                     "width = (int)1280, "
-                     "height =  (int)720, "
-                     "framerate =  (fraction)  { 15, 30, 60}"
-                     ";"
-                     "video/x-raw, "   // Depth HD1080
-                     "format = (string)GRAY16_LE, "
-                     "width = (int)1920, "
-                     "height = (int)1080, "
-                     "framerate = (fraction) { 15, 30, 60 }"
-                     ";"
-                     "video/x-raw, "   // Depth HD2K
-                     "format = (string)GRAY16_LE, "
-                     "width = (int)2208, "
-                     "height = (int)1242, "
-                     "framerate = (fraction)15"
-                     ";"
-                     "video/x-raw, "   // Depth HD1200 (GMSL2)
-                     "format = (string)GRAY16_LE, "
-                     "width = (int)1920, "
-                     "height = (int)1200, "
-                     "framerate = (fraction) { 15, 30, 60 }"
-                     ";"
-                     "video/x-raw, "   // Depth SVGA (GMSL2)
-                     "format = (string)GRAY16_LE, "
-                     "width = (int)960, "
-                     "height = (int)600, "
-                     "framerate = (fraction) { 15, 30, 60, 120 }"
+    // Working-resolution output is not limited to the camera capture modes.
+    // NV12 output can use any capped rate up to the maximum for its capture mode.
+    GST_STATIC_CAPS(("video/x-raw, format=(string){ BGRA, GRAY16_LE }, "
+                     "width=(int)[1,MAX], height=(int)[1,MAX], "
+                     "framerate=(fraction)[0/1,MAX]"
 #ifdef SL_ENABLE_ADVANCED_CAPTURE_API
                      ";"
                      "video/x-raw(memory:NVMM), "   // NV12 HD1200 (GMSL2 zero-copy)
                      "format = (string)NV12, "
                      "width = (int)1920, "
                      "height = (int)1200, "
-                     "framerate = (fraction) { 15, 30, 60 }"
+                     "framerate = (fraction) [0/1,60/1]"
                      ";"
                      "video/x-raw(memory:NVMM), "   // NV12 HD1080 (GMSL2 zero-copy)
                      "format = (string)NV12, "
                      "width = (int)1920, "
                      "height = (int)1080, "
-                     "framerate = (fraction) { 15, 30, 60 }"
+                     "framerate = (fraction) [0/1,60/1]"
                      ";"
                      "video/x-raw(memory:NVMM), "   // NV12 SVGA (GMSL2 zero-copy)
                      "format = (string)NV12, "
                      "width = (int)960, "
                      "height = (int)600, "
-                     "framerate = (fraction) { 15, 30, 60, 120 }"
+                     "framerate = (fraction) [0/1,120/1]"
 #ifdef HAVE_NVBUFSURFTRANSFORM
                      ";"
                      "video/x-raw(memory:NVMM), "   // NV12 stereo HD1200 (side-by-side)
                      "format = (string)NV12, "
                      "width = (int)3840, "
                      "height = (int)1200, "
-                     "framerate = (fraction) { 15, 30, 60 }"
+                     "framerate = (fraction) [0/1,60/1]"
                      ";"
                      "video/x-raw(memory:NVMM), "   // NV12 stereo HD1080 (side-by-side)
                      "format = (string)NV12, "
                      "width = (int)3840, "
                      "height = (int)1080, "
-                     "framerate = (fraction) { 15, 30, 60 }"
+                     "framerate = (fraction) [0/1,60/1]"
                      ";"
                      "video/x-raw(memory:NVMM), "   // NV12 stereo SVGA (side-by-side)
                      "format = (string)NV12, "
                      "width = (int)1920, "
                      "height = (int)600, "
-                     "framerate = (fraction) { 15, 30, 60, 120 }"
+                     "framerate = (fraction) [0/1,120/1]"
 #endif  // HAVE_NVBUFSURFTRANSFORM
 #endif  // SL_ENABLE_ADVANCED_CAPTURE_API
                      )));
@@ -1121,6 +1193,16 @@ static void gst_zedsrc_class_init(GstZedSrcClass *klass) {
         g_param_spec_enum("stream-type", "Image stream type", "Image stream type",
                           GST_TYPE_ZED_STREAM_TYPE, DEFAULT_PROP_STREAM_TYPE,
                           (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+
+#ifdef GST_ZEDSRC_HAVE_RECTIFIED_NV12
+    g_object_class_install_property(
+        gobject_class, PROP_NV12_RECTIFIED,
+        g_param_spec_boolean("nv12-rectified", "Rectified NV12 zero-copy images",
+                             "Output rectified images instead of the raw sensor images with the "
+                             "NV12 zero-copy stream types",
+                             DEFAULT_PROP_NV12_RECTIFIED,
+                             (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+#endif
 
     g_object_class_install_property(
         gobject_class, PROP_SDK_VERBOSE,
@@ -1190,6 +1272,23 @@ static void gst_zedsrc_class_init(GstZedSrcClass *klass) {
         g_param_spec_enum("depth-mode", "Depth Mode", "Depth Mode", GST_TYPE_ZED_DEPTH_MODE,
                           DEFAULT_PROP_DEPTH_MODE,
                           (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 5)
+    g_object_class_install_property(
+        gobject_class, PROP_DEPTH_PRECISION,
+        g_param_spec_enum("depth-precision", "Depth Precision",
+                          "Precision of the NEURAL depth inference", GST_TYPE_ZED_DEPTH_PRECISION,
+                          DEFAULT_PROP_DEPTH_PRECISION,
+                          (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+
+    g_object_class_install_property(
+        gobject_class, PROP_ALLOW_DEPTH_CUDA_GRAPH,
+        g_param_spec_boolean("allow-depth-cuda-graph", "Allow depth CUDA graph",
+                             "Lower the CPU cost and the runtime of the NEURAL depth by recording "
+                             "its computation once, at the cost of a larger share of the GPU",
+                             DEFAULT_PROP_ALLOW_DEPTH_CUDA_GRAPH,
+                             (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+#endif
 
     g_object_class_install_property(
         gobject_class, PROP_DIS_SELF_CALIB,
@@ -1287,6 +1386,17 @@ static void gst_zedsrc_class_init(GstZedSrcClass *klass) {
         g_param_spec_enum("positional-tracking-mode", "Positional tracking mode",
                           "Positional tracking mode", GST_TYPE_ZED_PT_MODE, DEFAULT_PROP_PT_MODE,
                           (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 5)
+    g_object_class_install_property(
+        gobject_class, PROP_POS_COMPUTE_PREF,
+        g_param_spec_enum("positional-tracking-compute-preference",
+                          "Positional tracking compute preference",
+                          "How much GPU the GEN_3 positional tracking may use. PREFER_GPU makes "
+                          "the tracking faster at the cost of GPU usage",
+                          GST_TYPE_ZED_COMPUTE_PREF, DEFAULT_PROP_PT_COMPUTE_PREF,
+                          (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+#endif
 
     g_object_class_install_property(
         gobject_class, PROP_CAMERA_STATIC,
@@ -1543,6 +1653,15 @@ static void gst_zedsrc_class_init(GstZedSrcClass *klass) {
                           GST_TYPE_ZED_BT_MODEL_TYPE, DEFAULT_PROP_BT_MODEL,
                           (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
 
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 5)
+    g_object_class_install_property(
+        gobject_class, PROP_BT_MODEL_GEN,
+        g_param_spec_enum("bt-model-gen", "Body Tracking model generation",
+                          "Generation of the body tracking network", GST_TYPE_ZED_BT_MODEL_GEN_TYPE,
+                          DEFAULT_PROP_BT_MODEL_GEN,
+                          (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+#endif
+
     g_object_class_install_property(
         gobject_class, PROP_BT_FORMAT,
         g_param_spec_enum("bt-format", "Body Tracking format", "Body Tracking format",
@@ -1773,8 +1892,21 @@ static void gst_zedsrc_class_init(GstZedSrcClass *klass) {
     g_object_class_install_property(
         gobject_class, PROP_ASYNC_GRAB_CAMERA_RECOVERY,
         g_param_spec_boolean("async-grab-camera-recovery", "Async Grab Camera Recovery",
-                             "Async Grab Camera Recovery", DEFAULT_PROP_ASYNC_GRAB_CAMERA_RECOVERY,
+                             "Reconnect a USB camera in the background when its connection is "
+                             "lost: the pipeline can still be stopped or paused meanwhile, and the "
+                             "stream resumes when the camera is back. When false, the stream is "
+                             "blocked until the reconnection ends",
+                             DEFAULT_PROP_ASYNC_GRAB_CAMERA_RECOVERY,
                              (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
+
+    g_object_class_install_property(
+        gobject_class, PROP_CAMERA_RECOVERY_TIMEOUT_SEC,
+        g_param_spec_float("camera-recovery-timeout-sec", "Camera Recovery Timeout Seconds",
+                           "How long to wait for a restarting camera (ZED X reboot, USB "
+                           "reconnection) before stopping the stream with an error, in seconds. "
+                           "0 stops the stream at once",
+                           0.0f, 600.0f, DEFAULT_PROP_CAMERA_RECOVERY_TIMEOUT_SEC,
+                           (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
 
     g_object_class_install_property(
         gobject_class, PROP_GRAB_COMPUTE_CAPPING_FPS,
@@ -1850,13 +1982,29 @@ static void gst_zedsrc_reset(GstZedSrc *src) {
     gst_zedsrc_stereo_sbs_pool_cleanup(src, FALSE);
 #endif
 
+#ifdef SL_ENABLE_ADVANCED_CAPTURE_API
+    g_mutex_lock(&src->close_lock);
+    gint in_use = g_atomic_int_get(&src->raw_buffers_in_use);
+    if (in_use > 0 && src->zed.isOpened()) {
+        // Closing now would free the images still used downstream
+        GST_INFO_OBJECT(src,
+                        "%d images are still used downstream, the camera is closed once they "
+                        "are released",
+                        in_use);
+        src->close_pending = TRUE;
+    } else if (src->zed.isOpened()) {
+        src->zed.close();
+    }
+    g_mutex_unlock(&src->close_lock);
+#else
     if (src->zed.isOpened()) {
         src->zed.close();
     }
+#endif
 
     src->out_framesize = 0;
     src->is_started = FALSE;
-    src->effective_fps = 0;
+    src->wait.camera_restarting = FALSE;
 
     src->last_frame_count = 0;
     src->total_dropped_frames = 0;
@@ -1889,9 +2037,12 @@ static void gst_zedsrc_init(GstZedSrc *src) {
     src->stream_port = DEFAULT_PROP_STREAM_PORT;
     src->stream_type = DEFAULT_PROP_STREAM_TYPE;
     src->resolved_stream_type = -1;   // Not resolved yet
+    src->nv12_rectified = DEFAULT_PROP_NV12_RECTIFIED;
     src->depth_min_dist = DEFAULT_PROP_DEPTH_MIN;
     src->depth_max_dist = DEFAULT_PROP_DEPTH_MAX;
     src->depth_mode = DEFAULT_PROP_DEPTH_MODE;
+    src->depth_precision = DEFAULT_PROP_DEPTH_PRECISION;
+    src->allow_depth_cuda_graph = DEFAULT_PROP_ALLOW_DEPTH_CUDA_GRAPH;
     src->camera_disable_self_calib = DEFAULT_PROP_DIS_SELF_CALIB;
     src->depth_stabilization = DEFAULT_PROP_DEPTH_STAB;
     src->coord_sys = DEFAULT_PROP_COORD_SYS;
@@ -1902,6 +2053,7 @@ static void gst_zedsrc_init(GstZedSrc *src) {
     src->sensors_required = DEFAULT_PROP_SENSORS_REQUIRED;
     src->enable_image_enhancement = DEFAULT_PROP_ENABLE_IMAGE_ENHANCEMENT;
     src->open_timeout_sec = DEFAULT_PROP_OPEN_TIMEOUT_SEC;
+    src->camera_recovery_timeout_sec = DEFAULT_PROP_CAMERA_RECOVERY_TIMEOUT_SEC;
     src->async_grab_camera_recovery = DEFAULT_PROP_ASYNC_GRAB_CAMERA_RECOVERY;
     src->grab_compute_capping_fps = DEFAULT_PROP_GRAB_COMPUTE_CAPPING_FPS;
     src->enable_image_validity_check = DEFAULT_PROP_ENABLE_IMAGE_VALIDITY_CHECK;
@@ -1936,6 +2088,7 @@ static void gst_zedsrc_init(GstZedSrc *src) {
     src->init_orient_pitch = DEFAULT_PROP_POS_INIT_PITCH;
     src->init_orient_yaw = DEFAULT_PROP_POS_INIT_YAW;
     src->pos_trk_mode = DEFAULT_PROP_PT_MODE;
+    src->pos_trk_compute_pref = DEFAULT_PROP_PT_COMPUTE_PREF;
 
     src->object_detection = DEFAULT_PROP_OD_ENABLE;
     src->od_instance_id = DEFAULT_PROP_OD_INSTANCE_ID;
@@ -1961,6 +2114,7 @@ static void gst_zedsrc_init(GstZedSrc *src) {
     src->body_tracking = DEFAULT_PROP_BT_ENABLE;
     src->bt_enable_segm_output = DEFAULT_PROP_BT_SEGM;
     src->bt_model = DEFAULT_PROP_BT_MODEL;
+    src->bt_model_gen = DEFAULT_PROP_BT_MODEL_GEN;
     src->bt_format = DEFAULT_PROP_BT_FORMAT;
     src->bt_reduce_precision = DEFAULT_PROP_BT_ALLOW_REDUCED_PRECISION_INFERENCE;
     src->bt_max_range = DEFAULT_PROP_BT_MAX_RANGE;
@@ -1999,7 +2153,7 @@ static void gst_zedsrc_init(GstZedSrc *src) {
     src->svo_rec_active = FALSE;
     // <---- Parameters initialization
 
-    src->stop_requested = FALSE;
+    gst_zed_wait_init(&src->wait);
     src->caps = NULL;
 
 #if defined(SL_ENABLE_ADVANCED_CAPTURE_API) && defined(HAVE_NVBUFSURFTRANSFORM)
@@ -2007,12 +2161,19 @@ static void gst_zedsrc_init(GstZedSrc *src) {
         src->stereo_sbs_pool[i] = NULL;
         g_atomic_int_set(&src->stereo_sbs_pool_in_use[i], 0);
     }
+    src->stereo_sbs_release_count = 0;
     src->stereo_sbs_pool_width = 0;
     src->stereo_sbs_pool_height = 0;
     src->stereo_sbs_pool_gpu_id = -1;
     src->stereo_sbs_pool_mem_type = -1;
     src->stereo_sbs_pool_layout = -1;
     src->stereo_sbs_pool_color_format = -1;
+#endif
+
+#ifdef SL_ENABLE_ADVANCED_CAPTURE_API
+    src->raw_buffers_in_use = 0;
+    src->close_pending = FALSE;
+    g_mutex_init(&src->close_lock);
 #endif
 
     gst_zedsrc_reset(src);
@@ -2376,6 +2537,9 @@ void gst_zedsrc_set_property(GObject *object, guint property_id, const GValue *v
     case PROP_OPEN_TIMEOUT_SEC:
         src->open_timeout_sec = g_value_get_float(value);
         break;
+    case PROP_CAMERA_RECOVERY_TIMEOUT_SEC:
+        src->camera_recovery_timeout_sec = g_value_get_float(value);
+        break;
     case PROP_ASYNC_GRAB_CAMERA_RECOVERY:
         src->async_grab_camera_recovery = g_value_get_boolean(value);
         break;
@@ -2409,6 +2573,21 @@ void gst_zedsrc_set_property(GObject *object, guint property_id, const GValue *v
         break;
     case PROP_OD_CUSTOM_ONNX_DYNAMIC_INPUT_SHAPE_H:
         src->od_custom_onnx_dynamic_input_shape_h = g_value_get_int(value);
+        break;
+    case PROP_DEPTH_PRECISION:
+        src->depth_precision = g_value_get_enum(value);
+        break;
+    case PROP_ALLOW_DEPTH_CUDA_GRAPH:
+        src->allow_depth_cuda_graph = g_value_get_boolean(value);
+        break;
+    case PROP_POS_COMPUTE_PREF:
+        src->pos_trk_compute_pref = g_value_get_enum(value);
+        break;
+    case PROP_BT_MODEL_GEN:
+        src->bt_model_gen = g_value_get_enum(value);
+        break;
+    case PROP_NV12_RECTIFIED:
+        src->nv12_rectified = g_value_get_boolean(value);
         break;
     default:
         G_OBJECT_WARN_INVALID_PROPERTY_ID(object, property_id, pspec);
@@ -2728,6 +2907,9 @@ void gst_zedsrc_get_property(GObject *object, guint property_id, GValue *value, 
     case PROP_OPEN_TIMEOUT_SEC:
         g_value_set_float(value, src->open_timeout_sec);
         break;
+    case PROP_CAMERA_RECOVERY_TIMEOUT_SEC:
+        g_value_set_float(value, src->camera_recovery_timeout_sec);
+        break;
     case PROP_ASYNC_GRAB_CAMERA_RECOVERY:
         g_value_set_boolean(value, src->async_grab_camera_recovery);
         break;
@@ -2761,6 +2943,21 @@ void gst_zedsrc_get_property(GObject *object, guint property_id, GValue *value, 
     case PROP_OD_CUSTOM_ONNX_DYNAMIC_INPUT_SHAPE_H:
         g_value_set_int(value, src->od_custom_onnx_dynamic_input_shape_h);
         break;
+    case PROP_DEPTH_PRECISION:
+        g_value_set_enum(value, src->depth_precision);
+        break;
+    case PROP_ALLOW_DEPTH_CUDA_GRAPH:
+        g_value_set_boolean(value, src->allow_depth_cuda_graph);
+        break;
+    case PROP_POS_COMPUTE_PREF:
+        g_value_set_enum(value, src->pos_trk_compute_pref);
+        break;
+    case PROP_BT_MODEL_GEN:
+        g_value_set_enum(value, src->bt_model_gen);
+        break;
+    case PROP_NV12_RECTIFIED:
+        g_value_set_boolean(value, src->nv12_rectified);
+        break;
     default:
         G_OBJECT_WARN_INVALID_PROPERTY_ID(object, property_id, pspec);
         break;
@@ -2792,6 +2989,14 @@ void gst_zedsrc_finalize(GObject *object) {
 #if defined(SL_ENABLE_ADVANCED_CAPTURE_API) && defined(HAVE_NVBUFSURFTRANSFORM)
     gst_zedsrc_stereo_sbs_pool_cleanup(src, TRUE);
 #endif
+#ifdef SL_ENABLE_ADVANCED_CAPTURE_API
+    // The wrapped raw buffers hold a reference on the element: none can be left here
+    if (src->zed.isOpened()) {
+        src->zed.close();
+    }
+    g_mutex_clear(&src->close_lock);
+#endif
+    gst_zed_wait_clear(&src->wait);
 
     if (src->caps) {
         gst_caps_unref(src->caps);
@@ -2881,19 +3086,31 @@ static void gst_zedsrc_resolve_stream_type(GstZedSrc *src) {
 #ifdef SL_ENABLE_ADVANCED_CAPTURE_API
     // Check if downstream accepts NV12 NVMM (or is inconclusive, e.g. RTSP bins)
     if (!gst_zedsrc_downstream_rejects_nvmm(src)) {
-        // Check if camera is GMSL - NV12 zero-copy only works with GMSL cameras
-        // Note: ZED X One (mono) cameras use zedxonesrc plugin, not zedsrc
-        sl::MODEL model = src->zed.getCameraInformation().camera_model;
-        if (model == sl::MODEL::ZED_X || model == sl::MODEL::ZED_XM) {
+        // The NV12 zero-copy buffers, raw or rectified, come from a live GMSL camera: an SVO file
+        // or a stream has none. Note: ZED X One (mono) cameras use zedxonesrc plugin, not zedsrc
+        sl::CameraInformation cam_info = src->zed.getCameraInformation();
+        sl::MODEL model = cam_info.camera_model;
+        const gboolean live = cam_info.input_type != sl::INPUT_TYPE::SVO &&
+                              cam_info.input_type != sl::INPUT_TYPE::STREAM;
+        gboolean nv12_supported = live && (model == sl::MODEL::ZED_X || model == sl::MODEL::ZED_XM);
+#ifdef GST_ZEDSRC_HAVE_RECTIFIED_NV12
+        // The HDR cameras have no raw NV12 buffer, but provide rectified ones
+        if (live && src->nv12_rectified &&
+            (model == sl::MODEL::ZED_X_HDR || model == sl::MODEL::ZED_X_HDR_MINI ||
+             model == sl::MODEL::ZED_X_HDR_MAX)) {
+            nv12_supported = TRUE;
+        }
+#endif
+        if (nv12_supported) {
             src->resolved_stream_type = GST_ZEDSRC_RAW_NV12;
             GST_INFO_OBJECT(src, "Auto-negotiated to NV12 zero-copy (stream-type=%d)",
                             src->resolved_stream_type);
             return;
         } else {
             GST_INFO_OBJECT(src,
-                            "Camera model %s does not support NV12 zero-copy, "
+                            "No NV12 zero-copy images from a %s with the %s input, "
                             "falling back to BGRA",
-                            sl::toString(model).c_str());
+                            sl::toString(model).c_str(), sl::toString(cam_info.input_type).c_str());
         }
     } else {
         GST_INFO_OBJECT(src, "Downstream rejects NVMM, falling back to BGRA");
@@ -2908,14 +3125,13 @@ static void gst_zedsrc_resolve_stream_type(GstZedSrc *src) {
                     src->resolved_stream_type);
 }
 
-static gboolean gst_zedsrc_calculate_caps(GstZedSrc *src) {
+static gboolean gst_zedsrc_calculate_caps(GstZedSrc *src, gfloat grab_compute_capping_fps) {
     GST_TRACE_OBJECT(src, "gst_zedsrc_calculate_caps");
 
     // Use resolved_stream_type which accounts for AUTO negotiation
     gint stream_type = src->resolved_stream_type;
 
     guint32 width, height;
-    gint fps;
     GstVideoInfo vinfo;
     GstVideoFormat format = GST_VIDEO_FORMAT_BGRA;
 
@@ -2931,8 +3147,16 @@ static gboolean gst_zedsrc_calculate_caps(GstZedSrc *src) {
 
     sl::CameraInformation cam_info = src->zed.getCameraInformation();
 
-    width = cam_info.camera_configuration.resolution.width;
-    height = cam_info.camera_configuration.resolution.height;
+    // The NV12 zero-copy buffers keep the capture resolution; the other images are retrieved at
+    // the working resolution, smaller with max-working-res
+    src->retrieve_res = src->zed.getRetrieveImageResolution();
+    if (format == GST_VIDEO_FORMAT_NV12) {
+        width = cam_info.camera_configuration.resolution.width;
+        height = cam_info.camera_configuration.resolution.height;
+    } else {
+        width = src->retrieve_res.width;
+        height = src->retrieve_res.height;
+    }
 
     if (stream_type == GST_ZEDSRC_LEFT_RIGHT || stream_type == GST_ZEDSRC_LEFT_DEPTH) {
         height *= 2;
@@ -2945,20 +3169,20 @@ static gboolean gst_zedsrc_calculate_caps(GstZedSrc *src) {
     }
 #endif
 
-    fps = static_cast<gint>(cam_info.camera_configuration.fps);
+    gint fps_n = static_cast<gint>(cam_info.camera_configuration.fps);
+    gint fps_d = 1;
+    src->capped_frame_duration = GST_CLOCK_TIME_NONE;
 
-    // When grab_compute_capping_fps is active and lower than camera FPS,
-    // use it as the effective output framerate so downstream elements
-    // (queues, muxers, sinks) schedule correctly and don't add latency.
-    if (src->grab_compute_capping_fps > 0.0f &&
-        src->grab_compute_capping_fps < static_cast<float>(fps)) {
-        GST_INFO_OBJECT(src,
-                         "grab_compute_capping_fps (%.1f) < camera FPS (%d), "
-                         "using capped rate as effective output FPS",
-                         src->grab_compute_capping_fps, fps);
-        fps = static_cast<gint>(src->grab_compute_capping_fps);
+    // The SDK can limit live camera grabs while capture runs at the requested camera rate.
+    const bool live_camera = cam_info.input_type != sl::INPUT_TYPE::SVO &&
+                             cam_info.input_type != sl::INPUT_TYPE::STREAM;
+    if (live_camera && grab_compute_capping_fps > 0.0f &&
+        grab_compute_capping_fps < fps_n) {
+        gst_util_double_to_fraction(grab_compute_capping_fps, &fps_n, &fps_d);
+        if (fps_n > 0) {
+            src->capped_frame_duration = gst_util_uint64_scale_int(GST_SECOND, fps_d, fps_n);
+        }
     }
-    src->effective_fps = fps;
 
     if (format != GST_VIDEO_FORMAT_UNKNOWN) {
         gst_video_info_init(&vinfo);
@@ -2968,8 +3192,8 @@ static gboolean gst_zedsrc_calculate_caps(GstZedSrc *src) {
             src->caps = NULL;
         }
         src->out_framesize = (guint) GST_VIDEO_INFO_SIZE(&vinfo);
-        vinfo.fps_n = fps;
-        vinfo.fps_d = 1;
+        vinfo.fps_n = fps_n;
+        vinfo.fps_d = fps_d;
         src->caps = gst_video_info_to_caps(&vinfo);
 
         if (G_UNLIKELY(!src->caps)) {
@@ -3005,6 +3229,18 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
 #endif
 
     GST_TRACE_OBJECT(src, "gst_zedsrc_calculate_caps");
+
+#ifdef SL_ENABLE_ADVANCED_CAPTURE_API
+    g_mutex_lock(&src->close_lock);
+    if (src->close_pending) {
+        GST_WARNING_OBJECT(src,
+                           "Restarting while images of the previous run are still used "
+                           "downstream: they are no longer valid");
+        src->zed.close();
+        src->close_pending = FALSE;
+    }
+    g_mutex_unlock(&src->close_lock);
+#endif
 
     // ----> Set init parameters
     sl::InitParameters init_params;
@@ -3063,7 +3299,14 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
                 "automatically activated");
         }
     }
-    if (src->pos_tracking && init_params.depth_mode == sl::DEPTH_MODE::NONE) {
+    // GEN_1 and GEN_2 need the depth, GEN_3 runs without it (ZED SDK 5.2 and newer)
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 2)
+    const gboolean pos_trk_needs_depth = src->pos_trk_mode != GST_ZEDSRC_PT_GEN_3;
+#else
+    const gboolean pos_trk_needs_depth = TRUE;
+#endif
+    if (src->pos_tracking && pos_trk_needs_depth &&
+        init_params.depth_mode == sl::DEPTH_MODE::NONE) {
         init_params.depth_mode = sl::DEPTH_MODE::NEURAL;
         src->depth_mode = static_cast<gint>(init_params.depth_mode);
 
@@ -3090,6 +3333,13 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
     GST_INFO(" * MAX depth: %g", init_params.depth_maximum_distance);
     init_params.depth_stabilization = src->depth_stabilization;
     GST_INFO(" * Depth Stabilization: %d", init_params.depth_stabilization);
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 5)
+    init_params.depth_precision = static_cast<sl::DEPTH_PRECISION>(src->depth_precision);
+    GST_INFO(" * Depth Precision: %s", sl::toString(init_params.depth_precision).c_str());
+    init_params.allow_depth_cuda_graph = src->allow_depth_cuda_graph == TRUE;
+    GST_INFO(" * Allow Depth CUDA Graph: %s",
+             (init_params.allow_depth_cuda_graph ? "TRUE" : "FALSE"));
+#endif
     init_params.camera_disable_self_calib = src->camera_disable_self_calib == TRUE;
     GST_INFO(" * Disable self calibration: %s",
              (init_params.camera_disable_self_calib ? "TRUE" : "FALSE"));
@@ -3285,6 +3535,12 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
         sl::PositionalTrackingParameters pos_trk_params;
         pos_trk_params.mode = static_cast<sl::POSITIONAL_TRACKING_MODE>(src->pos_trk_mode);
         GST_INFO(" * Pos. Tracking mode: %s", sl::toString(pos_trk_params.mode).c_str());
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 5)
+        pos_trk_params.compute_preference =
+            static_cast<sl::COMPUTE_PREFERENCE>(src->pos_trk_compute_pref);
+        GST_INFO(" * Compute preference: %s",
+                 sl::toString(pos_trk_params.compute_preference).c_str());
+#endif
         pos_trk_params.set_as_static = (src->camera_static == TRUE);
         GST_INFO(" * Camera static: %s", (pos_trk_params.set_as_static ? "TRUE" : "FALSE"));
         sl::String area_file_path(static_cast<char *>(src->area_file_path->str));
@@ -3407,6 +3663,11 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
         bt_params.instance_module_id = BT_INSTANCE_MODULE_ID;
         bt_params.detection_model = static_cast<sl::BODY_TRACKING_MODEL>(src->bt_model);
         GST_INFO(" * Body Tracking model: %s", sl::toString(bt_params.detection_model).c_str());
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 5)
+        bt_params.model_gen = static_cast<sl::BODY_TRACKING_MODEL_GEN>(src->bt_model_gen);
+        GST_INFO(" * Body Tracking model generation: %s",
+                 sl::toString(bt_params.model_gen).c_str());
+#endif
         bt_params.body_format = static_cast<sl::BODY_FORMAT>(src->bt_format);
         GST_INFO(" * Body Format: %s", sl::toString(bt_params.body_format).c_str());
         bt_params.allow_reduced_precision_inference = src->bt_reduce_precision;
@@ -3445,7 +3706,55 @@ static gboolean gst_zedsrc_start(GstBaseSrc *bsrc) {
     // Resolve stream type (handles AUTO negotiation based on downstream caps)
     gst_zedsrc_resolve_stream_type(src);
 
-    if (!gst_zedsrc_calculate_caps(src)) {
+#ifdef SL_ENABLE_ADVANCED_CAPTURE_API
+    // The NV12 zero-copy buffers come from a live GMSL capture, and the HDR cameras only provide
+    // rectified ones
+    if (src->resolved_stream_type == GST_ZEDSRC_RAW_NV12 ||
+        src->resolved_stream_type == GST_ZEDSRC_RAW_NV12_STEREO ||
+        src->resolved_stream_type == GST_ZEDSRC_RAW_NV12_RIGHT) {
+        sl::CameraInformation cam_info = src->zed.getCameraInformation();
+        sl::MODEL model = cam_info.camera_model;
+        if (cam_info.input_type == sl::INPUT_TYPE::SVO ||
+            cam_info.input_type == sl::INPUT_TYPE::STREAM) {
+            GST_ELEMENT_ERROR(src, RESOURCE, SETTINGS,
+                              ("NV12 zero-copy images are only available from a live GMSL camera, "
+                               "not from an SVO file or a stream, use a BGRA stream type"),
+                              (NULL));
+            return FALSE;
+        }
+        if (!src->nv12_rectified &&
+            (model == sl::MODEL::ZED_X_HDR || model == sl::MODEL::ZED_X_HDR_MINI ||
+             model == sl::MODEL::ZED_X_HDR_MAX)) {
+#ifdef GST_ZEDSRC_HAVE_RECTIFIED_NV12
+            GST_ELEMENT_ERROR(src, RESOURCE, SETTINGS,
+                              ("The ZED X HDR cameras do not provide raw NV12 zero-copy images, "
+                               "set nv12-rectified=true to get rectified ones"),
+                              (NULL));
+#else
+            GST_ELEMENT_ERROR(src, RESOURCE, SETTINGS,
+                              ("The ZED X HDR cameras do not provide raw NV12 zero-copy images, "
+                               "use a BGRA stream type"),
+                              (NULL));
+#endif
+            return FALSE;
+        }
+    }
+#endif
+
+#ifdef GST_ZEDSRC_HAVE_RECTIFIED_NV12
+    if (src->nv12_rectified) {
+        if (src->resolved_stream_type == GST_ZEDSRC_RAW_NV12 ||
+            src->resolved_stream_type == GST_ZEDSRC_RAW_NV12_STEREO ||
+            src->resolved_stream_type == GST_ZEDSRC_RAW_NV12_RIGHT) {
+            GST_INFO(" * NV12 zero-copy images: rectified");
+        } else {
+            GST_WARNING_OBJECT(src, "'nv12-rectified' only applies to the NV12 zero-copy stream "
+                                    "types, the setting is ignored");
+        }
+    }
+#endif
+
+    if (!gst_zedsrc_calculate_caps(src, init_params.grab_compute_capping_fps)) {
         return FALSE;
     }
 
@@ -3541,7 +3850,8 @@ static gboolean gst_zedsrc_unlock(GstBaseSrc *bsrc) {
 
     GST_TRACE_OBJECT(src, "gst_zedsrc_unlock");
 
-    src->stop_requested = TRUE;
+    // Wakes up create() if it waits for a camera restart or for a surface held downstream
+    gst_zed_wait_unlock(&src->wait);
 
     return TRUE;
 }
@@ -3551,7 +3861,7 @@ static gboolean gst_zedsrc_unlock_stop(GstBaseSrc *bsrc) {
 
     GST_TRACE_OBJECT(src, "gst_zedsrc_unlock_stop");
 
-    src->stop_requested = FALSE;
+    gst_zed_wait_unlock_stop(&src->wait);
 
     return TRUE;
 }
@@ -3569,10 +3879,10 @@ static gboolean gst_zedsrc_query(GstBaseSrc *bsrc, GstQuery *query) {
             return FALSE;
         }
 
-        // Calculate latency based on effective output FPS
-        // (accounts for grab_compute_capping_fps when active)
-        if (src->effective_fps > 0) {
-            min_latency = gst_util_uint64_scale_int(GST_SECOND, 1, src->effective_fps);
+        // Calculate latency based on configured FPS
+        // Latency is approximately one frame duration
+        if (src->camera_fps > 0) {
+            min_latency = gst_util_uint64_scale_int(GST_SECOND, 1, src->camera_fps);
             max_latency = min_latency * 2;   // Allow some buffer for processing
         } else {
             // Fallback to 30 FPS assumption
@@ -3944,17 +4254,77 @@ static void gst_zedsrc_attach_metadata(GstZedSrc *src, GstBuffer *buf, GstClockT
     GST_BUFFER_TIMESTAMP(buf) =
         GST_CLOCK_DIFF(gst_element_get_base_time(GST_ELEMENT(src)), clock_time);
     GST_BUFFER_DTS(buf) = GST_BUFFER_TIMESTAMP(buf);
-    if (src->effective_fps > 0) {
-        GST_BUFFER_DURATION(buf) = gst_util_uint64_scale_int(GST_SECOND, 1, src->effective_fps);
+    if (GST_CLOCK_TIME_IS_VALID(src->capped_frame_duration)) {
+        GST_BUFFER_DURATION(buf) = src->capped_frame_duration;
     }
     GST_BUFFER_OFFSET(buf) = src->buffer_index++;
     // <---- Timestamp meta-data
 
     offset = GST_BUFFER_OFFSET(buf);
-    gst_buffer_add_zed_src_meta(buf, info, pose, sens, src->object_detection | src->body_tracking,
-                                obj_count, obj_data, offset);
+    GstZedSrcMeta *meta =
+        gst_buffer_add_zed_src_meta(buf, info, pose, sens, src->object_detection | src->body_tracking,
+                                    obj_count, obj_data, offset);
+    if (meta) {
+        meta->image_timestamp_ns =
+            src->zed.getTimestamp(sl::TIME_REFERENCE::IMAGE).getNanoseconds();
+#if GST_ZEDSRC_SDK_AT_LEAST(5, 5)
+        // USB cameras and the HDR family report no per-frame exposure: the SDK would only return 0
+        // and log a warning
+        switch (cam_info.camera_model) {
+        case sl::MODEL::ZED:
+        case sl::MODEL::ZED_M:
+        case sl::MODEL::ZED2:
+        case sl::MODEL::ZED2i:
+        case sl::MODEL::ZED_X_HDR:
+        case sl::MODEL::ZED_X_HDR_MINI:
+        case sl::MODEL::ZED_X_HDR_MAX:
+            break;
+        default:
+            meta->center_of_exposure_timestamp_ns =
+                src->zed.getTimestamp(sl::TIME_REFERENCE::IMAGE_CENTER_OF_EXPOSURE)
+                    .getNanoseconds();
+            break;
+        }
+#endif
+    }
 
     delete[] obj_data;
+}
+
+// A retrieved image must have the negotiated size: a different one would overflow the buffer
+static gboolean gst_zedsrc_mat_size_ok(GstZedSrc *src, sl::Mat &mat, size_t row_bytes,
+                                       size_t rows) {
+    if (mat.getWidth() * mat.getPixelBytes() != row_bytes || mat.getHeight() != rows) {
+        GST_ELEMENT_ERROR(src, STREAM, FAILED,
+                          ("Retrieved a %zux%zu image instead of the negotiated size",
+                           mat.getWidth(), mat.getHeight()),
+                          (NULL));
+        return FALSE;
+    }
+    return TRUE;
+}
+
+// Copy a retrieved image into the buffer, rows of row_bytes every dst_step bytes: the image rows
+// can be padded, and a side by side buffer interleaves the rows of two images
+static gboolean gst_zedsrc_copy_mat(GstZedSrc *src, sl::Mat &mat, guint8 *dst, size_t dst_step,
+                                    size_t row_bytes, size_t rows) {
+    if (!gst_zedsrc_mat_size_ok(src, mat, row_bytes, rows)) {
+        return FALSE;
+    }
+    const sl::uchar1 *data = mat.getPtr<sl::uchar1>(sl::MEM::CPU);
+    const size_t step = mat.getStepBytes(sl::MEM::CPU);
+    if (data == dst && step == dst_step) {
+        return TRUE;   // Retrieved in place
+    }
+    GST_LOG_OBJECT(src, "Copying a %zux%zu image into the buffer", mat.getWidth(), mat.getHeight());
+    if (step == row_bytes && dst_step == row_bytes) {
+        memcpy(dst, data, row_bytes * rows);
+    } else {
+        for (size_t y = 0; y < rows; y++) {
+            memcpy(dst + y * dst_step, data + y * step, row_bytes);
+        }
+    }
+    return TRUE;
 }
 
 static GstFlowReturn gst_zedsrc_fill(GstPushSrc *psrc, GstBuffer *buf) {
@@ -3969,6 +4339,7 @@ static GstFlowReturn gst_zedsrc_fill(GstPushSrc *psrc, GstBuffer *buf) {
 
     gboolean mapped = FALSE;
     GstFlowReturn flow_ret = GST_FLOW_OK;
+    const guint unlock_count = gst_zed_wait_get_unlock_count(&src->wait);
 
     // objects we use later, but must be declared before any goto
     ZedObjectData obj_data[GST_ZEDSRC_MAX_OBJECTS] = {0};
@@ -4013,14 +4384,17 @@ static GstFlowReturn gst_zedsrc_fill(GstPushSrc *psrc, GstBuffer *buf) {
     gst_zedsrc_setup_runtime_parameters(src, zedRtParams);
     // <---- Set runtime parameters
 
-    /// Push zed cuda context as current
-    int cu_err = (int) cudaGetLastError();
-    if (cu_err > 0) {
-        GST_ELEMENT_ERROR(src, RESOURCE, FAILED, ("Cuda ERROR trigger before ZED SDK : %d", cu_err),
-                          (NULL));
-        return GST_FLOW_ERROR;
+    // A CUDA error left in this thread by another element is not ours: clear it so that it does
+    // not fail the ZED SDK calls below
+    {
+        const cudaError_t cu_err = cudaGetLastError();
+        if (cu_err != cudaSuccess) {
+            GST_WARNING_OBJECT(src, "Clearing a CUDA error raised before grabbing: %s",
+                               cudaGetErrorString(cu_err));
+        }
     }
 
+    /// Push zed cuda context as current
     zctx = src->zed.getCUDAContext();
     cuCtxPushCurrent_v2(zctx);
 
@@ -4028,6 +4402,10 @@ static GstFlowReturn gst_zedsrc_fill(GstPushSrc *psrc, GstBuffer *buf) {
 #define CHECK_RET_OR_GOTO(_ret_expr)                                                               \
     do {                                                                                           \
         ret = (_ret_expr);                                                                         \
+        if (gst_zed_is_restarting(ret)) {                                                          \
+            /* The camera started to restart after grab(): wait for it as grab() does */           \
+            goto grab;                                                                             \
+        }                                                                                          \
         if (ret != sl::ERROR_CODE::SUCCESS) {                                                      \
             GST_ELEMENT_ERROR(src, RESOURCE, FAILED,                                               \
                               ("Grabbing failed with error: '%s' - %s", sl::toString(ret).c_str(), \
@@ -4039,13 +4417,11 @@ static GstFlowReturn gst_zedsrc_fill(GstPushSrc *psrc, GstBuffer *buf) {
     } while (0)
 
     // ----> ZED grab
-    ret = src->zed.grab(zedRtParams);
-    if (ret > sl::ERROR_CODE::SUCCESS) {
-        GST_ELEMENT_ERROR(src, RESOURCE, FAILED,
-                          ("Grabbing failed with error: '%s' - %s", sl::toString(ret).c_str(),
-                           sl::toVerbose(ret).c_str()),
-                          (NULL));
-        flow_ret = GST_FLOW_ERROR;
+grab:
+    flow_ret = gst_zed_grab(GST_ELEMENT(src), &src->wait, unlock_count,
+                            src->camera_recovery_timeout_sec,
+                            [src, &zedRtParams]() { return src->zed.grab(zedRtParams); });
+    if (flow_ret != GST_FLOW_OK) {
         goto out;
     }
     // <---- ZED grab
@@ -4059,58 +4435,126 @@ static GstFlowReturn gst_zedsrc_fill(GstPushSrc *psrc, GstBuffer *buf) {
     }
     // <---- Clock update
 
-    // Memory mapping
-    if (FALSE == gst_buffer_map(buf, &minfo, GST_MAP_WRITE)) {
-        GST_ELEMENT_ERROR(src, RESOURCE, FAILED, ("Failed to map buffer for writing"), (NULL));
-        flow_ret = GST_FLOW_ERROR;
-        goto out;
+    // Memory mapping, already done when grabbing again after a camera restart
+    if (!mapped) {
+        if (FALSE == gst_buffer_map(buf, &minfo, GST_MAP_WRITE)) {
+            GST_ELEMENT_ERROR(src, RESOURCE, FAILED, ("Failed to map buffer for writing"),
+                              (NULL));
+            flow_ret = GST_FLOW_ERROR;
+            goto out;
+        }
+        mapped = TRUE;
     }
-    mapped = TRUE;
 
     // ----> Mats retrieving
     // NOTE: NV12 zero-copy modes (GST_ZEDSRC_RAW_NV12, GST_ZEDSRC_RAW_NV12_RIGHT,
     // GST_ZEDSRC_RAW_NV12_STEREO) are handled by gst_zedsrc_create() which wraps NvBufSurface
     // directly without memcpy. This fill() function only handles non-NVMM stream types.
+
+    // Retrieve the images straight into the output buffer, which saves a full image copy: the
+    // SDK writes them in place. The copy below only runs if the SDK had to allocate its own.
+    {
+        const size_t w = src->retrieve_res.width;
+        const size_t h = src->retrieve_res.height;
+        sl::uchar1 *data = minfo.data;
+        const gboolean two_images = stream_type == GST_ZEDSRC_LEFT_RIGHT ||
+                                    stream_type == GST_ZEDSRC_LEFT_RIGHT_SBS ||
+                                    stream_type == GST_ZEDSRC_LEFT_DEPTH;
+        const size_t bpp = (stream_type == GST_ZEDSRC_DEPTH_16) ? 2 : 4;
+        if (minfo.size == w * h * bpp * (two_images ? 2 : 1)) {
+            if (stream_type == GST_ZEDSRC_ONLY_LEFT || stream_type == GST_ZEDSRC_ONLY_RIGHT ||
+                stream_type == GST_ZEDSRC_LEFT_DEPTH) {
+                left_img = sl::Mat(w, h, sl::MAT_TYPE::U8_C4, data, w * 4, sl::MEM::CPU);
+            } else if (stream_type == GST_ZEDSRC_LEFT_RIGHT) {
+                left_img = sl::Mat(w, h, sl::MAT_TYPE::U8_C4, data, w * 4, sl::MEM::CPU);
+                right_img =
+                    sl::Mat(w, h, sl::MAT_TYPE::U8_C4, data + w * h * 4, w * 4, sl::MEM::CPU);
+            } else if (stream_type == GST_ZEDSRC_LEFT_RIGHT_SBS) {
+                // Each row holds a left row then a right row
+                left_img = sl::Mat(w, h, sl::MAT_TYPE::U8_C4, data, 2 * w * 4, sl::MEM::CPU);
+                right_img =
+                    sl::Mat(w, h, sl::MAT_TYPE::U8_C4, data + w * 4, 2 * w * 4, sl::MEM::CPU);
+            } else if (stream_type == GST_ZEDSRC_DEPTH_16) {
+                depth_data = sl::Mat(w, h, sl::MAT_TYPE::U16_C1, data, w * 2, sl::MEM::CPU);
+            }
+        }
+    }
+
+    // Retrieved at the caps resolution, the working resolution
     if (stream_type == GST_ZEDSRC_ONLY_LEFT) {
-        CHECK_RET_OR_GOTO(src->zed.retrieveImage(left_img, sl::VIEW::LEFT, sl::MEM::CPU));
-    } else if (stream_type == GST_ZEDSRC_ONLY_RIGHT) {
-        CHECK_RET_OR_GOTO(src->zed.retrieveImage(left_img, sl::VIEW::RIGHT, sl::MEM::CPU));
-    } else if (stream_type == GST_ZEDSRC_LEFT_RIGHT) {
-        CHECK_RET_OR_GOTO(src->zed.retrieveImage(left_img, sl::VIEW::LEFT, sl::MEM::CPU));
-        CHECK_RET_OR_GOTO(src->zed.retrieveImage(right_img, sl::VIEW::RIGHT, sl::MEM::CPU));
-    } else if (stream_type == GST_ZEDSRC_LEFT_RIGHT_SBS) {
-        CHECK_RET_OR_GOTO(src->zed.retrieveImage(left_img, sl::VIEW::SIDE_BY_SIDE, sl::MEM::CPU));
-    } else if (stream_type == GST_ZEDSRC_DEPTH_16) {
         CHECK_RET_OR_GOTO(
-            src->zed.retrieveMeasure(depth_data, sl::MEASURE::DEPTH_U16_MM, sl::MEM::CPU));
+            src->zed.retrieveImage(left_img, sl::VIEW::LEFT, sl::MEM::CPU, src->retrieve_res));
+    } else if (stream_type == GST_ZEDSRC_ONLY_RIGHT) {
+        CHECK_RET_OR_GOTO(
+            src->zed.retrieveImage(left_img, sl::VIEW::RIGHT, sl::MEM::CPU, src->retrieve_res));
+    } else if (stream_type == GST_ZEDSRC_LEFT_RIGHT) {
+        CHECK_RET_OR_GOTO(
+            src->zed.retrieveImage(left_img, sl::VIEW::LEFT, sl::MEM::CPU, src->retrieve_res));
+        CHECK_RET_OR_GOTO(
+            src->zed.retrieveImage(right_img, sl::VIEW::RIGHT, sl::MEM::CPU, src->retrieve_res));
+    } else if (stream_type == GST_ZEDSRC_LEFT_RIGHT_SBS) {
+        // Composed below: below the camera resolution the SDK side by side view fits both
+        // images in the width of one
+        CHECK_RET_OR_GOTO(
+            src->zed.retrieveImage(left_img, sl::VIEW::LEFT, sl::MEM::CPU, src->retrieve_res));
+        CHECK_RET_OR_GOTO(
+            src->zed.retrieveImage(right_img, sl::VIEW::RIGHT, sl::MEM::CPU, src->retrieve_res));
+    } else if (stream_type == GST_ZEDSRC_DEPTH_16) {
+        CHECK_RET_OR_GOTO(src->zed.retrieveMeasure(depth_data, sl::MEASURE::DEPTH_U16_MM,
+                                                   sl::MEM::CPU, src->retrieve_res));
     } else if (stream_type == GST_ZEDSRC_LEFT_DEPTH) {
-        CHECK_RET_OR_GOTO(src->zed.retrieveImage(left_img, sl::VIEW::LEFT, sl::MEM::CPU));
-        CHECK_RET_OR_GOTO(src->zed.retrieveMeasure(depth_data, sl::MEASURE::DEPTH, sl::MEM::CPU));
+        CHECK_RET_OR_GOTO(
+            src->zed.retrieveImage(left_img, sl::VIEW::LEFT, sl::MEM::CPU, src->retrieve_res));
+        CHECK_RET_OR_GOTO(src->zed.retrieveMeasure(depth_data, sl::MEASURE::DEPTH, sl::MEM::CPU,
+                                                   src->retrieve_res));
     }
 
     /* --- Memory copy into GstBuffer ------------------------------------ */
-    if (stream_type == GST_ZEDSRC_DEPTH_16) {
-        memcpy(minfo.data, depth_data.getPtr<sl::ushort1>(), minfo.size);
-    } else if (stream_type == GST_ZEDSRC_LEFT_RIGHT) {
-        /* Left RGB data on half top */
-        memcpy(minfo.data, left_img.getPtr<sl::uchar4>(), minfo.size / 2);
-        /* Right RGB data on half bottom */
-        memcpy(minfo.data + minfo.size / 2, right_img.getPtr<sl::uchar4>(), minfo.size / 2);
-    } else if (stream_type == GST_ZEDSRC_LEFT_DEPTH) {
-        /* RGB data on half top */
-        memcpy(minfo.data, left_img.getPtr<sl::uchar4>(), minfo.size / 2);
-
-        /* Depth data on half bottom */
-        {
-            uint32_t *gst_data = (uint32_t *) (minfo.data + minfo.size / 2);
-            sl::float1 *depthDataPtr = depth_data.getPtr<sl::float1>();
-
-            for (unsigned long i = 0; i < minfo.size / 8; i++) {
-                *(gst_data++) = static_cast<uint32_t>(*(depthDataPtr++));
+    {
+        // Every image has the height of the working resolution; the stereo and the left + depth
+        // types stack two of them, each filling half of the buffer
+        const size_t rows = src->retrieve_res.height;
+        const size_t half = minfo.size / 2;
+        gboolean copied;
+        if (stream_type == GST_ZEDSRC_LEFT_RIGHT) {
+            /* Left RGB data on half top, right on half bottom */
+            copied =
+                gst_zedsrc_copy_mat(src, left_img, minfo.data, half / rows, half / rows, rows) &&
+                gst_zedsrc_copy_mat(src, right_img, minfo.data + half, half / rows, half / rows,
+                                    rows);
+        } else if (stream_type == GST_ZEDSRC_LEFT_RIGHT_SBS) {
+            /* Left RGB data on half left of each row, right on half right */
+            const size_t row_bytes = minfo.size / rows;
+            copied =
+                gst_zedsrc_copy_mat(src, left_img, minfo.data, row_bytes, row_bytes / 2, rows) &&
+                gst_zedsrc_copy_mat(src, right_img, minfo.data + row_bytes / 2, row_bytes,
+                                    row_bytes / 2, rows);
+        } else if (stream_type == GST_ZEDSRC_LEFT_DEPTH) {
+            /* RGB data on half top, depth in millimeters on half bottom (32 bits per pixel) */
+            copied =
+                gst_zedsrc_copy_mat(src, left_img, minfo.data, half / rows, half / rows, rows) &&
+                gst_zedsrc_mat_size_ok(src, depth_data, half / rows, rows);
+            if (copied) {
+                uint32_t *gst_data = (uint32_t *) (minfo.data + half);
+                const size_t cols = half / rows / 4;
+                for (size_t y = 0; y < rows; y++) {
+                    const sl::float1 *depth_row =
+                        (const sl::float1 *) (depth_data.getPtr<sl::uchar1>() +
+                                              y * depth_data.getStepBytes());
+                    for (size_t x = 0; x < cols; x++) {
+                        *(gst_data++) = static_cast<uint32_t>(depth_row[x]);
+                    }
+                }
             }
+        } else {
+            sl::Mat &img = (stream_type == GST_ZEDSRC_DEPTH_16) ? depth_data : left_img;
+            copied = gst_zedsrc_copy_mat(src, img, minfo.data, minfo.size / rows,
+                                         src->retrieve_res.width * img.getPixelBytes(), rows);
         }
-    } else {
-        memcpy(minfo.data, left_img.getPtr<sl::uchar4>(), minfo.size);
+        if (!copied) {
+            flow_ret = GST_FLOW_ERROR;
+            goto out;
+        }
     }
     // <---- Memory copy
 
@@ -4124,25 +4568,140 @@ out:
     if (flow_ret != GST_FLOW_OK)
         return flow_ret;
 
-    if (src->stop_requested)
+    if (gst_zed_wait_is_unlocked(&src->wait, unlock_count))
         return GST_FLOW_FLUSHING;
 
     return GST_FLOW_OK;
 }
 
 #ifdef SL_ENABLE_ADVANCED_CAPTURE_API
+typedef struct {
+    GstZedSrc *src;
+    sl::RawBuffer *raw;
+} RawBufferWrappedCtx;
+
 /**
  * @brief Destroy callback for RawBuffer attached to GstBuffer
  *
  * This is called when the GstBuffer is unreffed, releasing the RawBuffer
- * back to the ZED SDK capture pipeline.
+ * back to the ZED SDK capture pipeline. Closes the camera if it was stopped
+ * while this buffer was still in use.
  */
 static void raw_buffer_destroy_notify(gpointer data) {
-    sl::RawBuffer *raw = static_cast<sl::RawBuffer *>(data);
-    if (raw) {
-        GST_DEBUG("Releasing RawBuffer back to SDK");
-        delete raw;
+    RawBufferWrappedCtx *ctx = static_cast<RawBufferWrappedCtx *>(data);
+    GstZedSrc *src = ctx->src;
+
+    GST_DEBUG("Releasing RawBuffer back to SDK");
+    delete ctx->raw;
+
+    if (g_atomic_int_dec_and_test(&src->raw_buffers_in_use)) {
+        g_mutex_lock(&src->close_lock);
+        if (src->close_pending && g_atomic_int_get(&src->raw_buffers_in_use) == 0) {
+            src->zed.close();
+            src->close_pending = FALSE;
+        }
+        g_mutex_unlock(&src->close_lock);
     }
+
+    gst_object_unref(src);
+    g_free(ctx);
+}
+
+#ifdef GST_ZEDSRC_HAVE_RECTIFIED_NV12
+/**
+ * @brief Copy a rectified NV12 surface into one of our own surfaces and wrap it into a GstBuffer
+ *
+ * The ZED SDK reuses its rectified surfaces after two frames, sooner than downstream elements
+ * (queues, encoders) may release a buffer, so they cannot be handed downstream directly.
+ * Waits for a free surface of the pool, see gst_zedsrc_stereo_sbs_pool_acquire.
+ */
+static GstFlowReturn gst_zedsrc_wrap_surface_copy(GstZedSrc *src, guint unlock_count,
+                                                  NvBufSurface *in_surf, GstBuffer **out_buf) {
+    *out_buf = NULL;
+    NvBufSurfaceParams *params = &in_surf->surfaceList[0];
+    GST_LOG_OBJECT(src, "Copying a %ux%u NV12 surface", params->width, params->height);
+
+    gint pool_index = -1;
+    NvBufSurface *dst_surf = NULL;
+    GstFlowReturn flow_ret = gst_zedsrc_stereo_sbs_pool_acquire(
+        src, unlock_count, params->width, params->height, in_surf->gpuId, in_surf->memType,
+        params->layout, params->colorFormat, &dst_surf, &pool_index);
+    if (flow_ret != GST_FLOW_OK) {
+        if (flow_ret != GST_FLOW_FLUSHING) {
+            GST_ERROR_OBJECT(src, "Failed to allocate NvBufSurface %ux%u", params->width,
+                             params->height);
+        }
+        return flow_ret;
+    }
+
+    NvBufSurfTransformParams transform_params;
+    memset(&transform_params, 0, sizeof(transform_params));
+    NvBufSurfTransform_Error transform_ret =
+        NvBufSurfTransform(in_surf, dst_surf, &transform_params);
+    if (transform_ret != NvBufSurfTransformError_Success) {
+        GST_ERROR_OBJECT(src, "NvBufSurfTransform failed: %d", transform_ret);
+        gst_zedsrc_stereo_sbs_release_slot(src, pool_index);
+        return GST_FLOW_ERROR;
+    }
+    // Consumers walking the batch by numFilled (V4L2 encoders) need it set
+    dst_surf->numFilled = 1;
+
+    StereoSbsWrappedCtx *ctx = g_new0(StereoSbsWrappedCtx, 1);
+    ctx->src = GST_ZED_SRC(gst_object_ref(src));
+    ctx->pool_index = pool_index;
+
+    *out_buf = gst_buffer_new_wrapped_full((GstMemoryFlags) 0, dst_surf, sizeof(NvBufSurface), 0,
+                                           sizeof(NvBufSurface), ctx,
+                                           stereo_sbs_wrapped_buffer_destroy_notify);
+    if (!*out_buf) {
+        stereo_sbs_wrapped_buffer_destroy_notify(ctx);
+        return GST_FLOW_ERROR;
+    }
+    return GST_FLOW_OK;
+}
+#endif
+
+/**
+ * @brief Wrap one NV12 NvBufSurface of a RawBuffer into a new GstBuffer
+ *
+ * Takes ownership of raw_buffer. A raw sensor surface is wrapped directly and the RawBuffer is
+ * released with the GstBuffer (the camera stays open until then), a rectified one is copied.
+ */
+static GstFlowReturn gst_zedsrc_wrap_nv12_surface(GstZedSrc *src, guint unlock_count,
+                                                  NvBufSurface *surf, sl::RawBuffer *raw_buffer,
+                                                  gboolean rectified, GstBuffer **out_buf) {
+#ifdef GST_ZEDSRC_HAVE_RECTIFIED_NV12
+    if (rectified) {
+        GstFlowReturn flow_ret = gst_zedsrc_wrap_surface_copy(src, unlock_count, surf, out_buf);
+        delete raw_buffer;
+        return flow_ret;
+    }
+#else
+    (void) unlock_count;
+    (void) rectified;
+#endif
+
+    RawBufferWrappedCtx *ctx = g_new0(RawBufferWrappedCtx, 1);
+    ctx->src = GST_ZED_SRC(gst_object_ref(src));
+    ctx->raw = raw_buffer;
+    g_atomic_int_inc(&src->raw_buffers_in_use);
+
+    // This is the NVIDIA convention: the buffer's memory data IS the NvBufSurface*
+    // DeepStream and other NVIDIA elements expect this format
+    *out_buf = gst_buffer_new_wrapped_full(
+        (GstMemoryFlags) 0,
+        surf,                       // Data pointer is the NvBufSurface*
+        sizeof(NvBufSurface),       // Max size
+        0,                          // Offset
+        sizeof(NvBufSurface),       // Size
+        ctx,                        // User data for destroy callback
+        raw_buffer_destroy_notify   // Called when buffer is unreffed
+    );
+    if (!*out_buf) {
+        raw_buffer_destroy_notify(ctx);
+        return GST_FLOW_ERROR;
+    }
+    return GST_FLOW_OK;
 }
 
 /**
@@ -4202,7 +4761,7 @@ static GstFlowReturn gst_zedsrc_create(GstPushSrc *psrc, GstBuffer **outbuf) {
     GstFlowReturn flow_ret = GST_FLOW_OK;
     GstClock *clock = nullptr;
     GstClockTime clock_time = GST_CLOCK_TIME_NONE;
-    CUcontext zctx;
+    const guint unlock_count = gst_zed_wait_get_unlock_count(&src->wait);
 
     // Acquisition start time
     if (!src->is_started) {
@@ -4224,34 +4783,48 @@ static GstFlowReturn gst_zedsrc_create(GstPushSrc *psrc, GstBuffer **outbuf) {
         return GST_FLOW_ERROR;
     }
 
-    ret = src->zed.grab(zedRtParams);
-    if (ret == sl::ERROR_CODE::END_OF_SVOFILE_REACHED) {
-        GST_INFO_OBJECT(src, "End of SVO file");
-        cuCtxPopCurrent_v2(NULL);
-        return GST_FLOW_EOS;
-    } else if (ret > sl::ERROR_CODE::SUCCESS) {
-        GST_ERROR_OBJECT(src, "grab() failed: %s", sl::toString(ret).c_str());
-        cuCtxPopCurrent_v2(NULL);
-        return GST_FLOW_ERROR;
-    }
+#ifdef GST_ZEDSRC_HAVE_RECTIFIED_NV12
+    const gboolean rectified = src->nv12_rectified;   // Read once: the property may change
+#else
+    const gboolean rectified = FALSE;
+#endif
+    sl::RawBuffer *raw_buffer = NULL;
+    for (;;) {
+        flow_ret = gst_zed_grab(GST_ELEMENT(src), &src->wait, unlock_count,
+                                src->camera_recovery_timeout_sec,
+                                [src, &zedRtParams]() { return src->zed.grab(zedRtParams); });
+        if (flow_ret != GST_FLOW_OK) {
+            cuCtxPopCurrent_v2(NULL);
+            return flow_ret;
+        }
 
-    // Get clock for timestamp
-    clock = gst_element_get_clock(GST_ELEMENT(src));
-    if (clock) {
-        clock_time = gst_clock_get_time(clock);
-        gst_object_unref(clock);
-    }
+        // Get clock for timestamp
+        clock = gst_element_get_clock(GST_ELEMENT(src));
+        if (clock) {
+            clock_time = gst_clock_get_time(clock);
+            gst_object_unref(clock);
+        }
 
-    // Retrieve RawBuffer - allocate on heap for GstBuffer lifecycle
-    sl::RawBuffer *raw_buffer = new sl::RawBuffer();
-    ret = src->zed.retrieveImage(*raw_buffer);
-    if (ret != sl::ERROR_CODE::SUCCESS) {
-        GST_ELEMENT_ERROR(src, RESOURCE, FAILED,
-                          ("Failed to retrieve RawBuffer: '%s'", sl::toString(ret).c_str()),
-                          (NULL));
+        // Retrieve RawBuffer - allocate on heap for GstBuffer lifecycle
+        raw_buffer = new sl::RawBuffer();
+#ifdef GST_ZEDSRC_HAVE_RECTIFIED_NV12
+        ret = src->zed.retrieveImage(*raw_buffer, rectified == TRUE);
+#else
+        ret = src->zed.retrieveImage(*raw_buffer);
+#endif
+        if (ret == sl::ERROR_CODE::SUCCESS) {
+            break;
+        }
         delete raw_buffer;
-        cuCtxPopCurrent_v2(NULL);
-        return GST_FLOW_ERROR;
+        raw_buffer = NULL;
+        if (!gst_zed_is_restarting(ret)) {
+            GST_ELEMENT_ERROR(src, RESOURCE, FAILED,
+                              ("Failed to retrieve RawBuffer: '%s'", sl::toString(ret).c_str()),
+                              (NULL));
+            cuCtxPopCurrent_v2(NULL);
+            return GST_FLOW_ERROR;
+        }
+        // The camera started to restart after grab(): wait for it as grab() does
     }
 
     // Get NvBufSurface for left eye
@@ -4321,33 +4894,22 @@ static GstFlowReturn gst_zedsrc_create(GstPushSrc *psrc, GstBuffer **outbuf) {
         GST_DEBUG_OBJECT(src, "Stereo composite: L=%ux%u R=%ux%u -> SbS=%ux%u", params_l->width,
                          params_l->height, params_r->width, params_r->height, stereo_w, single_h);
 
-        // Acquire reusable destination surface from pool (fallback to one-off if pool busy)
+        // Destination surface from the pool, waiting for downstream to release one if needed
         gint pool_index = -1;
-        NvBufSurface *dst_surf = gst_zedsrc_stereo_sbs_pool_acquire(
-            src, stereo_w, single_h, nvbuf->gpuId, nvbuf->memType, params_l->layout,
-            params_l->colorFormat, &pool_index);
-        gboolean from_pool = (pool_index >= 0 && dst_surf != NULL);
-
-        if (!dst_surf) {
-            NvBufSurfaceCreateParams create_params = {0};
-            create_params.gpuId = nvbuf->gpuId;
-            create_params.width = stereo_w;
-            create_params.height = single_h;
-            create_params.size = 0;
-            create_params.isContiguous = true;
-            create_params.colorFormat = params_l->colorFormat;
-            create_params.layout = params_l->layout;
-            create_params.memType = nvbuf->memType;
-
-            if (NvBufSurfaceCreate(&dst_surf, 1, &create_params) != 0 || !dst_surf) {
+        NvBufSurface *dst_surf = NULL;
+        GstFlowReturn acq_ret = gst_zedsrc_stereo_sbs_pool_acquire(
+            src, unlock_count, stereo_w, single_h, nvbuf->gpuId, nvbuf->memType,
+            params_l->layout, params_l->colorFormat, &dst_surf, &pool_index);
+        if (acq_ret != GST_FLOW_OK) {
+            if (acq_ret != GST_FLOW_FLUSHING) {
                 GST_ELEMENT_ERROR(
                     src, RESOURCE, FAILED,
                     ("Failed to allocate stereo composite NvBufSurface %ux%u", stereo_w, single_h),
                     (NULL));
-                delete raw_buffer;
-                cuCtxPopCurrent_v2(NULL);
-                return GST_FLOW_ERROR;
             }
+            delete raw_buffer;
+            cuCtxPopCurrent_v2(NULL);
+            return acq_ret;
         }
 
         // Composite left+right into destination in one call
@@ -4398,11 +4960,7 @@ static GstFlowReturn gst_zedsrc_create(GstPushSrc *psrc, GstBuffer **outbuf) {
         if (comp_ret != 0) {
             GST_ELEMENT_ERROR(src, RESOURCE, FAILED,
                               ("NvBufSurfTransformComposite failed: %d", comp_ret), (NULL));
-            if (from_pool) {
-                gst_zedsrc_stereo_sbs_release_slot(src, pool_index);
-            } else {
-                NvBufSurfaceDestroy(dst_surf);
-            }
+            gst_zedsrc_stereo_sbs_release_slot(src, pool_index);
             delete raw_buffer;
             cuCtxPopCurrent_v2(NULL);
             return GST_FLOW_ERROR;
@@ -4414,8 +4972,7 @@ static GstFlowReturn gst_zedsrc_create(GstPushSrc *psrc, GstBuffer **outbuf) {
 
         StereoSbsWrappedCtx *stereo_ctx = g_new0(StereoSbsWrappedCtx, 1);
         stereo_ctx->src = GST_ZED_SRC(gst_object_ref(src));
-        stereo_ctx->surf = dst_surf;
-        stereo_ctx->pool_index = from_pool ? pool_index : -1;
+        stereo_ctx->pool_index = pool_index;
 
         // Wrap the composited dst_surf into GstBuffer
         buf = gst_buffer_new_wrapped_full((GstMemoryFlags) 0,
@@ -4436,7 +4993,7 @@ static GstFlowReturn gst_zedsrc_create(GstPushSrc *psrc, GstBuffer **outbuf) {
         // <---- Stereo side-by-side
 #endif  // HAVE_NVBUFSURFTRANSFORM
     } else if (stream_type == GST_ZEDSRC_RAW_NV12_RIGHT) {
-        // ----> Right-eye NV12 zero-copy: wrap the right NvBufSurface directly
+        // ----> Right-eye NV12 zero-copy: wrap the right NvBufSurface
         NvBufSurface *nvbuf_r = static_cast<NvBufSurface *>(raw_buffer->getRawBufferRight());
         if (!nvbuf_r || nvbuf_r->numFilled == 0) {
             GST_ELEMENT_ERROR(src, RESOURCE, FAILED,
@@ -4447,42 +5004,28 @@ static GstFlowReturn gst_zedsrc_create(GstPushSrc *psrc, GstBuffer **outbuf) {
         }
         GST_DEBUG_OBJECT(src, "NvBufSurface R: %p, FD: %ld, size: %d", nvbuf_r,
                          nvbuf_r->surfaceList[0].bufferDesc, nvbuf_r->surfaceList[0].dataSize);
-        buf = gst_buffer_new_wrapped_full(
-            (GstMemoryFlags) 0,
-            nvbuf_r,                    // Data pointer is the NvBufSurface*
-            sizeof(NvBufSurface),       // Max size
-            0,                          // Offset
-            sizeof(NvBufSurface),       // Size
-            raw_buffer,                 // User data for destroy callback
-            raw_buffer_destroy_notify   // Called when buffer is unreffed
-        );
-        if (!buf) {
-            GST_ELEMENT_ERROR(src, RESOURCE, FAILED,
-                              ("Failed to wrap right-eye NvBufSurface into GstBuffer"), (NULL));
-            delete raw_buffer;
+        flow_ret = gst_zedsrc_wrap_nv12_surface(src, unlock_count, nvbuf_r, raw_buffer, rectified,
+                                                &buf);   // Owns raw_buffer
+        if (flow_ret != GST_FLOW_OK) {
+            if (flow_ret != GST_FLOW_FLUSHING) {
+                GST_ELEMENT_ERROR(src, RESOURCE, FAILED,
+                                  ("Failed to wrap right-eye NvBufSurface into GstBuffer"), (NULL));
+            }
             cuCtxPopCurrent_v2(NULL);
-            return GST_FLOW_ERROR;
+            return flow_ret;
         }
         // <---- Right-eye NV12 zero-copy
     } else {
-        // ----> Left-eye NV12 zero-copy: wrap the left NvBufSurface directly
-        // This is the NVIDIA convention: the buffer's memory data IS the NvBufSurface*
-        // DeepStream and other NVIDIA elements expect this format
-        buf = gst_buffer_new_wrapped_full(
-            (GstMemoryFlags) 0,
-            nvbuf,                      // Data pointer is the NvBufSurface*
-            sizeof(NvBufSurface),       // Max size
-            0,                          // Offset
-            sizeof(NvBufSurface),       // Size
-            raw_buffer,                 // User data for destroy callback
-            raw_buffer_destroy_notify   // Called when buffer is unreffed
-        );
-        if (!buf) {
-            GST_ELEMENT_ERROR(src, RESOURCE, FAILED,
-                              ("Failed to wrap left-eye NvBufSurface into GstBuffer"), (NULL));
-            delete raw_buffer;
+        // ----> Left-eye NV12 zero-copy: wrap the left NvBufSurface
+        flow_ret = gst_zedsrc_wrap_nv12_surface(src, unlock_count, nvbuf, raw_buffer, rectified,
+                                                &buf);   // Owns raw_buffer
+        if (flow_ret != GST_FLOW_OK) {
+            if (flow_ret != GST_FLOW_FLUSHING) {
+                GST_ELEMENT_ERROR(src, RESOURCE, FAILED,
+                                  ("Failed to wrap left-eye NvBufSurface into GstBuffer"), (NULL));
+            }
             cuCtxPopCurrent_v2(NULL);
-            return GST_FLOW_ERROR;
+            return flow_ret;
         }
         // <---- Left-eye NV12 zero-copy
     }
@@ -4492,7 +5035,7 @@ static GstFlowReturn gst_zedsrc_create(GstPushSrc *psrc, GstBuffer **outbuf) {
 
     cuCtxPopCurrent_v2(NULL);
 
-    if (src->stop_requested) {
+    if (gst_zed_wait_is_unlocked(&src->wait, unlock_count)) {
         gst_buffer_unref(buf);
         return GST_FLOW_FLUSHING;
     }
