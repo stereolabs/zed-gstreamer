@@ -4141,8 +4141,11 @@ static gboolean gst_zedsrc_start_camera(GstZedSrc *src) {
         sl::CameraInformation cam_info = src->zed.getCameraInformation();
         sl::MODEL model = cam_info.camera_model;
         // USB cameras have no native NV12 buffer either (retrieveImage() fails at the first frame,
-        // with INVALID_FUNCTION_CALL since ZED SDK 5.6)
-        if (cam_info.input_type != sl::INPUT_TYPE::GMSL) {
+        // with INVALID_FUNCTION_CALL since ZED SDK 5.6). A MIPI camera has them, through the same
+        // capture as a GMSL one: list the inputs without them rather than accept GMSL only
+        const sl::INPUT_TYPE input_type = cam_info.input_type;
+        if (input_type == sl::INPUT_TYPE::USB || input_type == sl::INPUT_TYPE::SVO ||
+            input_type == sl::INPUT_TYPE::STREAM) {
             GST_ELEMENT_ERROR(src, RESOURCE, SETTINGS,
                               ("NV12 zero-copy images are only available from a live GMSL camera, "
                                "not from a USB camera, an SVO file or a stream, use a BGRA stream "
