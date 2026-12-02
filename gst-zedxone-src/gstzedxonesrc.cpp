@@ -1011,7 +1011,7 @@ static void gst_zedxonesrc_reset(GstZedXOneSrc *src, gboolean defer_camera_close
     src->_outFramesize = 0;
     src->_isStarted = FALSE;
     src->_wait.camera_restarting = FALSE;
-    src->_wait.fallback_reported = FALSE;
+    src->_wait.fallback_status = GstZedFallbackStatus::NONE;
     src->_bufferIndex = 0;
 
     if (src->_caps) {
@@ -1169,11 +1169,7 @@ static gboolean gst_zedxonesrc_apply_color_correction_matrix(GstZedXOneSrc *src,
                               (NULL));
             return FALSE;
         }
-        GST_ELEMENT_WARNING(src, RESOURCE, SETTINGS,
-                            ("Invalid ctrl-color-correction-matrix '%s': 9 numbers, row by row, "
-                             "or an empty text are expected. The matrix is unchanged",
-                             text.c_str()),
-                            (NULL));
+        gst_zed_warn_invalid_color_correction_matrix(GST_ELEMENT(src), text.c_str());
         return TRUE;
     }
     if (at_start && use_camera_ccm) {
@@ -1460,11 +1456,8 @@ void gst_zedxonesrc_set_property(GObject *object, guint property_id, const GValu
         src->_streamType = g_value_get_enum(value);
         break;
     case PROP_COLOR_CORRECTION_MATRIX:
-        str = g_value_get_string(value);
-        GST_OBJECT_LOCK(src);
-        g_string_assign(src->_colorCorrectionMatrix, str ? str : "");
-        src->_ccmUpdated = TRUE;
-        GST_OBJECT_UNLOCK(src);
+        gst_zed_store_color_correction_matrix(GST_BASE_SRC(src), src->_colorCorrectionMatrix,
+                                              &src->_ccmUpdated, g_value_get_string(value));
         break;
     case PROP_IMU_SAMPLING_RATE:
         src->_imuSamplingRate = g_value_get_enum(value);

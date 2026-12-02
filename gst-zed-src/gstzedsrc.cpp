@@ -2246,7 +2246,7 @@ static void gst_zedsrc_reset(GstZedSrc *src, gboolean defer_camera_close) {
     src->out_framesize = 0;
     src->is_started = FALSE;
     src->wait.camera_restarting = FALSE;
-    src->wait.fallback_reported = FALSE;
+    src->wait.fallback_status = GstZedFallbackStatus::NONE;
 
     src->last_frame_count = 0;
     src->total_dropped_frames = 0;
@@ -2850,12 +2850,8 @@ void gst_zedsrc_set_property(GObject *object, guint property_id, const GValue *v
         src->imu_gyro_range = g_value_get_enum(value);
         break;
     case PROP_COLOR_CORRECTION_MATRIX:
-        str = g_value_get_string(value);
-        GST_OBJECT_LOCK(src);
-        g_string_assign(src->color_correction_matrix, str ? str : "");
-        // Applied by the streaming thread, or by start()
-        src->ccm_updated = TRUE;
-        GST_OBJECT_UNLOCK(src);
+        gst_zed_store_color_correction_matrix(GST_BASE_SRC(src), src->color_correction_matrix,
+                                              &src->ccm_updated, g_value_get_string(value));
         break;
     default:
         G_OBJECT_WARN_INVALID_PROPERTY_ID(object, property_id, pspec);
@@ -3516,11 +3512,7 @@ static gboolean gst_zedsrc_apply_color_correction_matrix(GstZedSrc *src, gboolea
                               (NULL));
             ok = FALSE;
         } else {
-            GST_ELEMENT_WARNING(src, RESOURCE, SETTINGS,
-                                ("Invalid ctrl-color-correction-matrix '%s': 9 numbers, row by "
-                                 "row, or an empty text are expected. The matrix is unchanged",
-                                 text),
-                                (NULL));
+            gst_zed_warn_invalid_color_correction_matrix(GST_ELEMENT(src), text);
         }
     } else if (at_start && use_camera_ccm) {
         // The camera opens with its own color correction

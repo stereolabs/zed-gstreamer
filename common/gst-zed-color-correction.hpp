@@ -24,6 +24,7 @@
 #pragma once
 
 #include <cmath>
+#include <gst/base/gstbasesrc.h>
 #include <gst/gst.h>
 #include <sl/Camera.hpp>
 
@@ -71,6 +72,35 @@ static inline gboolean gst_zed_parse_color_correction_matrix(const gchar *text,
     }
     *use_camera_ccm = FALSE;
     return TRUE;
+}
+
+static inline void gst_zed_warn_invalid_color_correction_matrix(GstElement *element,
+                                                                const gchar *text) {
+    GST_ELEMENT_WARNING(element, RESOURCE, SETTINGS,
+                        ("Invalid ctrl-color-correction-matrix '%s': 9 numbers, row by row, "
+                         "or an empty text are expected. The matrix is unchanged",
+                         text),
+                        (NULL));
+}
+
+static inline void gst_zed_store_color_correction_matrix(GstBaseSrc *source, GString *matrix,
+                                                         gboolean *updated, const gchar *text) {
+    gboolean use_camera_ccm;
+    float coefficients[GST_ZED_CCM_SIZE];
+    const gboolean valid =
+        gst_zed_parse_color_correction_matrix(text, &use_camera_ccm, coefficients);
+
+    GST_OBJECT_LOCK(source);
+    // Keep an invalid initial value for start() to report. Once startup begins, reject bad updates
+    // before replacing the value that the streaming thread and future starts use.
+    if (!valid && (GST_BASE_SRC_IS_STARTING(source) || GST_BASE_SRC_IS_STARTED(source))) {
+        GST_OBJECT_UNLOCK(source);
+        gst_zed_warn_invalid_color_correction_matrix(GST_ELEMENT(source), text);
+        return;
+    }
+    g_string_assign(matrix, text ? text : "");
+    *updated = TRUE;
+    GST_OBJECT_UNLOCK(source);
 }
 
 #if ZED_SDK_MAJOR_VERSION > 5 || (ZED_SDK_MAJOR_VERSION == 5 && ZED_SDK_MINOR_VERSION >= 6)
