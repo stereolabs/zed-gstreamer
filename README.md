@@ -34,13 +34,13 @@ GStreamer package for ZED Cameras. The package is composed of several elements:
 
 ### Prerequisites
 
-* [ZED SDK v5.5](https://www.stereolabs.com/developers/release/5.5). Older ZED SDK v5 versions are supported, without the features marked `SDK 5.5+`
+* [ZED SDK v5.6](https://www.stereolabs.com/developers/release/5.6). Older ZED SDK v5 versions are supported, without the features marked `SDK 5.6+` (and `SDK 5.5+` before v5.5)
 * CMake (v3.6+)
 * GStreamer 1.0
 
 ### Windows installation
 
-* Install the latest ZED SDK from the [official download page](https://www.stereolabs.com/developers/release/5.5) [Optional to compile the `zedsrc` element to acquire data from a ZED camera device]
+* Install the latest ZED SDK from the [official download page](https://www.stereolabs.com/developers/release/5.6) [Optional to compile the `zedsrc` element to acquire data from a ZED camera device]
 * Install [Git](https://git-scm.com/) or download a ZIP archive
 * Install [CMake](https://cmake.org/)
 * Install a [GStreamer distribution (**both `runtime` and `development` installers**)](https://gstreamer.freedesktop.org/download/).
@@ -61,7 +61,7 @@ GStreamer package for ZED Cameras. The package is composed of several elements:
 
 #### Install prerequisites
 
-* Install the latest ZED SDK from the [official download page](https://www.stereolabs.com/developers/release/5.5)
+* Install the latest ZED SDK from the [official download page](https://www.stereolabs.com/developers/release/5.6)
 
 * Update the list of `apt` available packages
 
@@ -255,6 +255,9 @@ Most of the properties follow the same name as the C++ API. Except that `_` is r
   ctrl-brightness     : Image brightness
                         flags: readable, writable
                         Integer. Range: 0 - 8 Default: 4 
+  ctrl-color-correction-matrix: 3x3 matrix converting the sensor RGB values to linear sRGB, row by row: 9 numbers separated by spaces or commas. Empty for the color correction of the camera. ZED X cameras, can be changed while playing (SDK 5.6+)
+                        flags: readable, writable
+                        String. Default: ""
   ctrl-contrast       : Image contrast
                         flags: readable, writable
                         Integer. Range: 0 - 8 Default: 4 
@@ -291,6 +294,13 @@ Most of the properties follow the same name as the C++ API. Except that `_` is r
   ctrl-whitebalance-temperature: Image white balance temperature
                         flags: readable, writable
                         Integer. Range: 2800 - 6500 Default: 4600 
+  depth-compute-device: Processor that runs the NEURAL depth network. DLA and PVA (experimental) run the NEURAL_LIGHT depth mode on an accelerator of a Jetson to leave the GPU to the application, and fall back to the GPU where they cannot be used (SDK 5.6+)
+                        flags: readable, writable
+                        Enum "GstZedSrcDepthComputeDevice" Default: 0, "AUTO"
+                           (0): AUTO             - The processor that gives the best depth performance (currently the GPU)
+                           (1): GPU              - The GPU
+                           (2): DLA              - Experimental. NEURAL_LIGHT on a DLA of a Jetson AGX Orin or Orin NX with JetPack 6
+                           (3): PVA              - Experimental. NEURAL_LIGHT on the PVA of a Jetson AGX Orin, Orin NX (JetPack 6 and 7.2) or Thor
   depth-maximum-distance: Maximum depth value
                         flags: readable, writable
                         Float. Range:             500 -           40000 Default:           20000 
@@ -300,6 +310,7 @@ Most of the properties follow the same name as the C++ API. Except that `_` is r
   depth-mode          : Depth Mode
                         flags: readable, writable
                         Enum "GstZedsrcDepthMode" Default: 0, "NONE"
+                           (8): NEURAL_MAX       - Most accurate Neural disparity estimation, requires AI module. For high-end GPUs (e.g. Jetson AGX Thor) or SVO processing (SDK 5.6+)
                            (6): NEURAL_PLUS      - More accurate Neural disparity estimation, Requires AI module.
                            (5): NEURAL           - End to End Neural disparity estimation, requires AI module
                            (4): NEURAL_LIGHT     - End to End Neural disparity estimation (light), requires AI module
@@ -311,7 +322,7 @@ Most of the properties follow the same name as the C++ API. Except that `_` is r
                         flags: readable, writable
                         Enum "GstZedSrcDepthPrecision" Default: 0, "FP16"
                            (0): FP16             - Default precision
-                           (1): INT8             - Faster and lighter at a small accuracy cost. NEURAL depth mode only, falls back to FP16 when not supported
+                           (1): INT8             - 8-bit inference, faster and lighter at an accuracy cost, for the NEURAL_LIGHT, NEURAL, NEURAL_PLUS and NEURAL_MAX depth modes (FP8 on the GPUs that support it). Falls back to FP16 when not supported. With SDK 5.5, NEURAL depth mode only
   depth-stabilization : Enable depth stabilization
                         flags: readable, writable
                         Integer. Range: 0 - 100 Default: 1 
@@ -333,6 +344,29 @@ Most of the properties follow the same name as the C++ API. Except that `_` is r
   fill-mode           : Specify the Depth Fill Mode
                         flags: readable, writable
                         Boolean. Default: false
+  imu-accelerometer-range: Full-scale range of the accelerometer of the ZED X family cameras, with ZED X driver 1.5.0 or newer: a smaller range gives a finer resolution, a larger one avoids saturation (SDK 5.6+)
+                        flags: readable, writable
+                        Enum "GstZedSrcAccelRange" Default: 0, "DEFAULT"
+                           (0): DEFAULT          - Camera default (+/-12 g on ZED X cameras)
+                           (1): G_3              - +/-3 g
+                           (2): G_6              - +/-6 g
+                           (3): G_12             - +/-12 g
+                           (4): G_24             - +/-24 g
+  imu-gyroscope-range : Full-scale range of the gyroscope of the ZED X family cameras, with ZED X driver 1.5.0 or newer (SDK 5.6+)
+                        flags: readable, writable
+                        Enum "GstZedSrcGyroRange" Default: 0, "DEFAULT"
+                           (0): DEFAULT          - Camera default (+/-1000 deg/s on ZED X cameras)
+                           (1): DPS_250          - +/-250 deg/s
+                           (2): DPS_500          - +/-500 deg/s
+                           (3): DPS_1000         - +/-1000 deg/s
+                           (4): DPS_2000         - +/-2000 deg/s
+  imu-sampling-rate   : IMU sampling rate of the ZED X family cameras (the others keep their default). OFF opens the camera without its IMU (SDK 5.6+)
+                        flags: readable, writable
+                        Enum "GstZedSrcImuSamplingRate" Default: 0, "DEFAULT"
+                           (0): DEFAULT          - Camera default (200 Hz on ZED X cameras)
+                           (1): HZ_200           - 200 Hz
+                           (2): HZ_400           - 400 Hz (ZED X driver 1.5.0 or newer)
+                           (3): OFF              - The camera is opened without its IMU (requires sensors-required=false)
   initial-world-transform-pitch: Pitch orientation of the camera in the world frame when the camera is started
                         flags: readable, writable
                         Float. Range:               0 -             360 Default:               0 
@@ -451,6 +485,7 @@ Most of the properties follow the same name as the C++ API. Except that `_` is r
                            (0): AUTO             - Let the ZED SDK choose
                            (1): PREFER_CPU       - Keep the processing on the CPU
                            (2): PREFER_GPU       - Use the GPU when it is faster
+                           (3): PREFER_ACCELERATORS - Experimental. Run part of the GEN_3 tracking on the PVA of a Jetson AGX Orin, Orin NX or Thor, using less CPU (AUTO elsewhere) (SDK 5.6+)
   positional-tracking-mode: Positional tracking mode
                         flags: readable, writable
                         Enum "GstZedsrcPtMode" Default: 0, "GEN_1"
@@ -585,6 +620,9 @@ Most of the properties follow the same name as the C++ API. Except that `_` is r
   ctrl-auto-exposure-range-min: Minimum exposure time in microseconds for the automatic exposure setting
                         flags: readable, writable
                         Integer. Range: 1024 - 66666 Default: 1024 
+  ctrl-color-correction-matrix: 3x3 matrix converting the sensor RGB values to linear sRGB, row by row: 9 numbers separated by spaces or commas. Empty for the color correction of the camera. Can be changed while playing (SDK 5.6+)
+                        flags: readable, writable
+                        String. Default: ""
   ctrl-denoising      : Denoising factor
                         flags: readable, writable
                         Integer. Range: 0 - 100 Default: 50 
@@ -618,6 +656,29 @@ Most of the properties follow the same name as the C++ API. Except that `_` is r
   enable-hdr          : Enable HDR if supported by resolution and frame rate.
                         flags: readable, writable
                         Boolean. Default: false
+  imu-accelerometer-range: Full-scale range of the accelerometer, with ZED X driver 1.5.0 or newer: a smaller range gives a finer resolution, a larger one avoids saturation (SDK 5.6+)
+                        flags: readable, writable
+                        Enum "GstZedXOneSrcAccelRange" Default: 0, "DEFAULT"
+                           (0): DEFAULT          - Camera default (+/-12 g)
+                           (1): G_3              - +/-3 g
+                           (2): G_6              - +/-6 g
+                           (3): G_12             - +/-12 g
+                           (4): G_24             - +/-24 g
+  imu-gyroscope-range : Full-scale range of the gyroscope, with ZED X driver 1.5.0 or newer (SDK 5.6+)
+                        flags: readable, writable
+                        Enum "GstZedXOneSrcGyroRange" Default: 0, "DEFAULT"
+                           (0): DEFAULT          - Camera default (+/-1000 deg/s)
+                           (1): DPS_250          - +/-250 deg/s
+                           (2): DPS_500          - +/-500 deg/s
+                           (3): DPS_1000         - +/-1000 deg/s
+                           (4): DPS_2000         - +/-2000 deg/s
+  imu-sampling-rate   : IMU sampling rate. OFF opens the camera without its IMU (SDK 5.6+)
+                        flags: readable, writable
+                        Enum "GstZedXOneSrcImuSamplingRate" Default: 0, "DEFAULT"
+                           (0): DEFAULT          - Camera default (200 Hz)
+                           (1): HZ_200           - 200 Hz
+                           (2): HZ_400           - 400 Hz (ZED X driver 1.5.0 or newer)
+                           (3): OFF              - The camera is opened without its IMU
   name                : The name of the object
                         flags: readable, writable, 0x2000
                         String. Default: "zedxonesrc0"

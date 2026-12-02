@@ -80,7 +80,7 @@ include_directories(
 )
 
 # values used when registering plugins
-add_definitions(-DGST_PACKAGE_VERSION="5.5")
+add_definitions(-DGST_PACKAGE_VERSION="5.6")
 add_definitions(-DGST_PACKAGE_LICENSE="LGPL")
 add_definitions(-DGST_PACKAGE_ORIGIN="https://github.com/stereolabs/zed-gstreamer")
 add_definitions(-DGST_PACKAGE_NAME="${CMAKE_PROJECT_NAME}")

@@ -28,6 +28,8 @@
 #include <gst/gst.h>
 #include <sl/Camera.hpp>
 
+enum class GstZedFallbackStatus { NONE, PENDING, REPORTED };
+
 // GstBaseSrc calls unlock() to make create() return GST_FLOW_FLUSHING as soon as possible (stop,
 // flush, EOS event, PLAYING to PAUSED), then unlock_stop(). create() reads unlock_count once when
 // it starts: unlock() may be followed by unlock_stop() before create() looks again (EOS event), and
@@ -38,6 +40,7 @@ typedef struct {
     gboolean stop_requested;      // Set by unlock(), cleared by unlock_stop()
     guint unlock_count;           // Incremented by unlock()
     gboolean camera_restarting;   // Streaming thread only: grab() reports a camera restart
+    GstZedFallbackStatus fallback_status;   // Streaming thread only: tracks the fallback warning
 } GstZedWait;
 
 static inline void gst_zed_wait_init(GstZedWait *wait) {
@@ -46,6 +49,7 @@ static inline void gst_zed_wait_init(GstZedWait *wait) {
     wait->stop_requested = FALSE;
     wait->unlock_count = 0;
     wait->camera_restarting = FALSE;
+    wait->fallback_status = GstZedFallbackStatus::NONE;
 }
 
 static inline void gst_zed_wait_clear(GstZedWait *wait) {
@@ -114,9 +118,14 @@ static inline gboolean gst_zed_is_restarting(sl::ERROR_CODE ret) {
 template <typename GrabFn>
 static inline GstFlowReturn gst_zed_grab(GstElement *element, GstZedWait *wait, guint unlock_count,
                                          gfloat timeout_s, GrabFn grab_fn) {
+    const auto fallback = sl::ERROR_CODE::CONFIGURATION_FALLBACK;
     gint64 restart_start = 0;
     for (;;) {
         const sl::ERROR_CODE ret = grab_fn();
+        // The SDK may report a fallback only once, even if GStreamer discards this frame.
+        if (ret == fallback && wait->fallback_status == GstZedFallbackStatus::NONE) {
+            wait->fallback_status = GstZedFallbackStatus::PENDING;
+        }
 
         if (gst_zed_wait_is_unlocked(wait, unlock_count)) {
             return GST_FLOW_FLUSHING;
@@ -165,7 +174,16 @@ static inline GstFlowReturn gst_zed_grab(GstElement *element, GstZedWait *wait, 
             return GST_FLOW_ERROR;
         }
 
-        // SUCCESS, or a warning (negative code) that comes with a new image
+        // SUCCESS, or a warning (negative code) that comes with a new image.
+        // Report the fallback once per run, including when streaming resumes after a flush.
+        if (wait->fallback_status == GstZedFallbackStatus::PENDING) {
+            wait->fallback_status = GstZedFallbackStatus::REPORTED;
+            GST_ELEMENT_WARNING(element, RESOURCE, SETTINGS,
+                                ("The camera goes on with a fallback configuration, for example "
+                                 "the depth computed on the GPU instead of an accelerator"),
+                                ("grab: '%s' - %s", sl::toString(fallback).c_str(),
+                                 sl::toVerbose(fallback).c_str()));
+        }
         if (wait->camera_restarting) {
             wait->camera_restarting = FALSE;
             GST_ELEMENT_INFO(element, RESOURCE, READ, ("The camera is back, the stream resumes"),

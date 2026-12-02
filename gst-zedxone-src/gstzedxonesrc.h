@@ -100,6 +100,13 @@ struct _GstZedXOneSrc {
     gint _digitalGainRange_max;   // Maximum value for Automatic Digital Gain [1,256]
 
     gint _denoising;   // Image Denoising [0,100]
+    // Both fields are protected by the object lock. The streaming thread applies pending writes.
+    GString *_colorCorrectionMatrix;
+    gboolean _ccmUpdated;
+
+    gint _imuSamplingRate;   // sl::IMU_SAMPLING_RATE [enum]
+    gint _imuAccelRange;     // sl::ACCELEROMETER_RANGE [enum]
+    gint _imuGyroRange;      // sl::GYROSCOPE_RANGE [enum]
 
     gboolean _outputRectifiedImage;   // Output rectified image (FALSE for custom optics)
 
