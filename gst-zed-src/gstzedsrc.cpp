@@ -1277,6 +1277,7 @@ static GType gst_zedsrc_3d_meas_ref_frame_get_type(void) {
 static GstStaticPadTemplate gst_zedsrc_src_template = GST_STATIC_PAD_TEMPLATE(
     "src", GST_PAD_SRC, GST_PAD_ALWAYS,
     // Working-resolution output is not limited to the camera capture modes.
+    // NV12 output can use any capped rate up to the maximum for its capture mode.
     GST_STATIC_CAPS(("video/x-raw, format=(string){ BGRA, GRAY16_LE }, "
                      "width=(int)[1,MAX], height=(int)[1,MAX], "
                      "framerate=(fraction)[0/1,MAX]"
@@ -1286,38 +1287,38 @@ static GstStaticPadTemplate gst_zedsrc_src_template = GST_STATIC_PAD_TEMPLATE(
                      "format = (string)NV12, "
                      "width = (int)1920, "
                      "height = (int)1200, "
-                     "framerate = (fraction) { 15, 30, 60 }"
+                     "framerate = (fraction) [0/1,60/1]"
                      ";"
                      "video/x-raw(memory:NVMM), "   // NV12 HD1080 (GMSL2 zero-copy)
                      "format = (string)NV12, "
                      "width = (int)1920, "
                      "height = (int)1080, "
-                     "framerate = (fraction) { 15, 30, 60 }"
+                     "framerate = (fraction) [0/1,60/1]"
                      ";"
                      "video/x-raw(memory:NVMM), "   // NV12 SVGA (GMSL2 zero-copy)
                      "format = (string)NV12, "
                      "width = (int)960, "
                      "height = (int)600, "
-                     "framerate = (fraction) { 15, 30, 60, 120 }"
+                     "framerate = (fraction) [0/1,120/1]"
 #ifdef HAVE_NVBUFSURFTRANSFORM
                      ";"
                      "video/x-raw(memory:NVMM), "   // NV12 stereo HD1200 (side-by-side)
                      "format = (string)NV12, "
                      "width = (int)3840, "
                      "height = (int)1200, "
-                     "framerate = (fraction) { 15, 30, 60 }"
+                     "framerate = (fraction) [0/1,60/1]"
                      ";"
                      "video/x-raw(memory:NVMM), "   // NV12 stereo HD1080 (side-by-side)
                      "format = (string)NV12, "
                      "width = (int)3840, "
                      "height = (int)1080, "
-                     "framerate = (fraction) { 15, 30, 60 }"
+                     "framerate = (fraction) [0/1,60/1]"
                      ";"
                      "video/x-raw(memory:NVMM), "   // NV12 stereo SVGA (side-by-side)
                      "format = (string)NV12, "
                      "width = (int)1920, "
                      "height = (int)600, "
-                     "framerate = (fraction) { 15, 30, 60, 120 }"
+                     "framerate = (fraction) [0/1,120/1]"
 #endif  // HAVE_NVBUFSURFTRANSFORM
 #endif  // SL_ENABLE_ADVANCED_CAPTURE_API
                      )));
@@ -3409,14 +3410,13 @@ static void gst_zedsrc_resolve_stream_type(GstZedSrc *src) {
                     src->resolved_stream_type);
 }
 
-static gboolean gst_zedsrc_calculate_caps(GstZedSrc *src) {
+static gboolean gst_zedsrc_calculate_caps(GstZedSrc *src, gfloat grab_compute_capping_fps) {
     GST_TRACE_OBJECT(src, "gst_zedsrc_calculate_caps");
 
     // Use resolved_stream_type which accounts for AUTO negotiation
     gint stream_type = src->resolved_stream_type;
 
     guint32 width, height;
-    gint fps;
     GstVideoInfo vinfo;
     GstVideoFormat format = GST_VIDEO_FORMAT_BGRA;
 
@@ -3454,7 +3454,20 @@ static gboolean gst_zedsrc_calculate_caps(GstZedSrc *src) {
     }
 #endif
 
-    fps = static_cast<gint>(cam_info.camera_configuration.fps);
+    gint fps_n = static_cast<gint>(cam_info.camera_configuration.fps);
+    gint fps_d = 1;
+    src->capped_frame_duration = GST_CLOCK_TIME_NONE;
+
+    // The SDK can limit live camera grabs while capture runs at the requested camera rate.
+    const bool live_camera = cam_info.input_type != sl::INPUT_TYPE::SVO &&
+                             cam_info.input_type != sl::INPUT_TYPE::STREAM;
+    if (live_camera && grab_compute_capping_fps > 0.0f &&
+        grab_compute_capping_fps < fps_n) {
+        gst_util_double_to_fraction(grab_compute_capping_fps, &fps_n, &fps_d);
+        if (fps_n > 0) {
+            src->capped_frame_duration = gst_util_uint64_scale_int(GST_SECOND, fps_d, fps_n);
+        }
+    }
 
     if (format != GST_VIDEO_FORMAT_UNKNOWN) {
         gst_video_info_init(&vinfo);
@@ -3464,8 +3477,8 @@ static gboolean gst_zedsrc_calculate_caps(GstZedSrc *src) {
             src->caps = NULL;
         }
         src->out_framesize = (guint) GST_VIDEO_INFO_SIZE(&vinfo);
-        vinfo.fps_n = fps;
-        vinfo.fps_d = 1;
+        vinfo.fps_n = fps_n;
+        vinfo.fps_d = fps_d;
         src->caps = gst_video_info_to_caps(&vinfo);
 
         if (G_UNLIKELY(!src->caps)) {
@@ -4185,7 +4198,7 @@ static gboolean gst_zedsrc_start_camera(GstZedSrc *src) {
     }
 #endif
 
-    if (!gst_zedsrc_calculate_caps(src)) {
+    if (!gst_zedsrc_calculate_caps(src, init_params.grab_compute_capping_fps)) {
         return FALSE;
     }
 
@@ -4690,6 +4703,9 @@ static void gst_zedsrc_attach_metadata(GstZedSrc *src, GstBuffer *buf, GstClockT
     GST_BUFFER_TIMESTAMP(buf) =
         GST_CLOCK_DIFF(gst_element_get_base_time(GST_ELEMENT(src)), clock_time);
     GST_BUFFER_DTS(buf) = GST_BUFFER_TIMESTAMP(buf);
+    if (GST_CLOCK_TIME_IS_VALID(src->capped_frame_duration)) {
+        GST_BUFFER_DURATION(buf) = src->capped_frame_duration;
+    }
     GST_BUFFER_OFFSET(buf) = src->buffer_index++;
     // <---- Timestamp meta-data
 
