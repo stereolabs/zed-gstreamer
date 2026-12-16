@@ -194,9 +194,9 @@ Most of the properties follow the same name as the C++ API. Except that `_` is r
                         Enum "GstZedSrcFPS" Default: 15, "15  FPS"
                            (120): 120 FPS          - only SVGA (GMSL2) resolution
                            (100): 100 FPS          - only VGA (USB3) resolution
-                           (60): 60  FPS          - VGA (USB3), HD720, HD1080 (GMSL2), and HD1200 (GMSL2) resolutions
-                           (30): 30  FPS          - VGA (USB3), HD720 (USB3) and HD1080 (USB3/GMSL2) resolutions
-                           (15): 15  FPS          - all resolutions (NO GMSL2)
+                           (60): 60  FPS          - VGA (USB3), HD720 (USB3), HD1080 (GMSL2), HD1200 (GMSL2) and SVGA (GMSL2) resolutions
+                           (30): 30  FPS          - VGA (USB3), HD720 (USB3), HD1080 (USB3/GMSL2), HD1200 (GMSL2) and SVGA (GMSL2) resolutions
+                           (15): 15  FPS          - all resolutions
   camera-id           : Select camera from cameraID
                         flags: readable, writable
                         Integer. Range: 0 - 255 Default: 0 

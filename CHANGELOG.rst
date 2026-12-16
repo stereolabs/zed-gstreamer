@@ -28,6 +28,8 @@ ZED SDK v5.6
   zero-copy images, instead of failing at the first frame
 - The error of a failed positional tracking start explains the error, for example an area file given while
   `enable-area-memory` is false, which the GEN_3 positional tracking rejects since ZED SDK v5.6
+- Fix the descriptions of the `camera-fps` values of `zedsrc`: the GMSL2 cameras also run at 15 FPS, at every
+  resolution, and at 30 and 60 FPS in `HD1200` and `SVGA`
 
 ZED SDK v5.5
 --------------
