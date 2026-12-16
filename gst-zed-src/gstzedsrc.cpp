@@ -805,11 +805,15 @@ static GType gst_zedsrc_fps_get_type(void) {
         static GEnumValue pattern_types[] = {
             {GST_ZEDSRC_120FPS, "only SVGA (GMSL2) resolution", "120 FPS"},
             {GST_ZEDSRC_100FPS, "only VGA (USB3) resolution", "100 FPS"},
-            {GST_ZEDSRC_60FPS, "VGA (USB3), HD720, HD1080 (GMSL2), and HD1200 (GMSL2) resolutions",
+            {GST_ZEDSRC_60FPS,
+             "VGA (USB3), HD720 (USB3), HD1080 (GMSL2), HD1200 (GMSL2) and SVGA (GMSL2) "
+             "resolutions",
              "60  FPS"},
-            {GST_ZEDSRC_30FPS, "VGA (USB3), HD720 (USB3) and HD1080 (USB3/GMSL2) resolutions",
+            {GST_ZEDSRC_30FPS,
+             "VGA (USB3), HD720 (USB3), HD1080 (USB3/GMSL2), HD1200 (GMSL2) and SVGA (GMSL2) "
+             "resolutions",
              "30  FPS"},
-            {GST_ZEDSRC_15FPS, "all resolutions (NO GMSL2)", "15  FPS"},
+            {GST_ZEDSRC_15FPS, "all resolutions", "15  FPS"},
             {0, NULL, NULL},
         };
 
