@@ -200,6 +200,7 @@ struct _GstZedSrc {
 
     GstCaps *caps;
     guint out_framesize;
+    GstClockTime capped_frame_duration;
     sl::Resolution retrieve_res;   // Size of the BGRA and depth images: the working resolution
 
     GstZedWait wait;   // What create() waits for, ended by unlock()
